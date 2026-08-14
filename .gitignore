@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+dist/
+build/
+*.egg-info/
+
+# 环境与密钥
+.env
+.env.local
+*.pem
+*.key
+
+# Node
+node_modules/
+apps/web/dist/
+.vite/
+
+# 数据与产物
+sample-data/generated/
+data/external/citylearn/*/
+!data/external/citylearn/README.md
+artifacts/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
+
+
+# 临时产物与本地数据库
+.tmp/
+*.db
+
+# 独立前端项目（不纳入版本管理）
+Smart Solar/

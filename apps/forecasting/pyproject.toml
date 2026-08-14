@@ -1,0 +1,23 @@
+[project]
+name = "energy-forecasting"
+version = "0.1.0"
+description = "负荷与光伏预测（S1-05）"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.1",
+    "pandas>=2.2",
+    "scikit-learn>=1.5",
+    "energy-core",
+    "energy-domain",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/energy_forecasting"]
+
+[tool.uv.sources]
+energy-core = { workspace = true }
+energy-domain = { workspace = true }
