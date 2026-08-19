@@ -163,6 +163,8 @@ def test_display_summary_merges_published_milp_execution_storage_curve(
 def test_energy_day_view_contract_returns_96_slots_and_selection_metadata(
     client: TestClient,
 ) -> None:
+    _run_day_ahead(client, date(2026, 8, 19))
+
     response = client.get(
         "/api/v1/parks/park_demo_001/energy-day-view",
         params={"day": "2026-08-19", "slot": "05:00"},
@@ -173,8 +175,102 @@ def test_energy_day_view_contract_returns_96_slots_and_selection_metadata(
     assert body["day_status"] == "TODAY"
     assert body["selected_slot_start"].endswith("05:00:00+02:00")
     assert body["as_of"].endswith("05:15:00+02:00")
+    assert body["selection_source"] == "ACTUAL_EXECUTION"
     assert len(body["timeline"]) == 96
     assert body["interval_minutes"] == 15
+    assert body["availability"]["available"] is True
+    assert body["snapshot"] is not None
+
+
+def test_energy_day_view_marks_history_today_future_sources(
+    client: TestClient,
+) -> None:
+    today = _current_clock_date(client)
+    history_day = today - timedelta(days=1)
+    future_day = today + timedelta(days=1)
+    for plan_date in (history_day, today, future_day):
+        _run_day_ahead(client, plan_date)
+
+    history = client.get(
+        "/api/v1/parks/park_demo_001/energy-day-view",
+        params={"day": history_day.isoformat(), "slot": "10:00"},
+    )
+    current_actual = client.get(
+        "/api/v1/parks/park_demo_001/energy-day-view",
+        params={"day": today.isoformat(), "slot": "00:00"},
+    )
+    current_future = client.get(
+        "/api/v1/parks/park_demo_001/energy-day-view",
+        params={"day": today.isoformat(), "slot": "23:45"},
+    )
+    future = client.get(
+        "/api/v1/parks/park_demo_001/energy-day-view",
+        params={"day": future_day.isoformat(), "slot": "00:00"},
+    )
+
+    assert history.status_code == 200
+    assert current_actual.status_code == 200
+    assert current_future.status_code == 200
+    assert future.status_code == 200
+
+    history_data = history.json()["data"]
+    current_actual_data = current_actual.json()["data"]
+    current_future_data = current_future.json()["data"]
+    future_data = future.json()["data"]
+
+    assert history_data["day_status"] == "HISTORY"
+    assert history_data["selection_source"] == "ACTUAL_EXECUTION"
+    assert {point["source"] for point in history_data["timeline"]} == {
+        "ACTUAL_EXECUTION"
+    }
+
+    assert current_actual_data["day_status"] == "TODAY"
+    assert current_actual_data["selection_source"] == "ACTUAL_EXECUTION"
+    assert current_actual_data["timeline"][0]["source"] == "ACTUAL_EXECUTION"
+
+    assert current_future_data["day_status"] == "TODAY"
+    assert current_future_data["selection_source"] == "FORECAST_PLAN"
+    assert current_future_data["timeline"][-1]["source"] == "FORECAST_PLAN"
+
+    assert future_data["day_status"] == "FUTURE"
+    assert future_data["selection_source"] == "FORECAST_PLAN"
+    assert {point["source"] for point in future_data["timeline"]} == {"FORECAST_PLAN"}
+
+
+def test_energy_day_view_reports_unavailable_when_future_inputs_are_missing(
+    client: TestClient,
+) -> None:
+    missing_day = _current_clock_date(client) + timedelta(days=2)
+
+    response = client.get(
+        "/api/v1/parks/park_demo_001/energy-day-view",
+        params={"day": missing_day.isoformat(), "slot": "00:00"},
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["day_status"] == "FUTURE"
+    assert data["availability"]["available"] is False
+    assert "缺少" in data["availability"]["reason"]
+    assert data["snapshot"] is None
+    assert len(data["timeline"]) == 96
+
+
+def test_energy_day_view_selected_slot_as_of_is_interval_end(
+    client: TestClient,
+) -> None:
+    plan_date = _current_clock_date(client) + timedelta(days=1)
+    _run_day_ahead(client, plan_date)
+
+    response = client.get(
+        "/api/v1/parks/park_demo_001/energy-day-view",
+        params={"day": plan_date.isoformat(), "slot": "10:00"},
+    )
+
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["selected_slot_start"].endswith("10:00:00+02:00")
+    assert data["as_of"].endswith("10:15:00+02:00")
 
 
 def test_benefit_trend_uses_persisted_milp_results(client: TestClient) -> None:

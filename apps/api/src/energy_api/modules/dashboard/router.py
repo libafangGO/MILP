@@ -10,7 +10,7 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from energy_api.deps import ClockDep, RequestIdDep, SessionDep
-from energy_api.repositories.execution_repository import ExecutionRepository, ExecutionPointRecord
+from energy_api.repositories.execution_repository import ExecutionPointRecord, ExecutionRepository
 from energy_api.repositories.forecast_repository import ForecastRepository
 from energy_api.repositories.optimization_repository import (
     OptimizationRepository,
@@ -20,9 +20,15 @@ from energy_api.repositories.park_repository import ParkRepository
 from energy_api.repositories.telemetry_repository import TelemetryRepository
 from energy_api.response import Envelope, ok
 from energy_core.errors import NotFoundError
-from energy_core.timegrid import PARK_TIMEZONE, POINTS_PER_DAY, fixed_demo_day_grid
-from energy_domain import ForecastTarget, ObjectiveProfile, OptimizationParameters, SnapshotContent
-from energy_domain import QualityCode, TelemetryPoint
+from energy_core.timegrid import PARK_TIMEZONE, POINTS_PER_DAY, day_grid, fixed_demo_day_grid
+from energy_domain import (
+    ForecastTarget,
+    ObjectiveProfile,
+    OptimizationParameters,
+    QualityCode,
+    SnapshotContent,
+    TelemetryPoint,
+)
 from energy_simulator import dynamic_tariff_curve
 
 from .service import (
@@ -30,8 +36,11 @@ from .service import (
     DisplayIndicators,
     DisplaySeriesPoint,
     DisplayWeather,
+    ForecastPlanValues,
     PvAllocation,
     aggregate_day,
+    aggregate_energy_day_snapshot,
+    build_energy_day_view_timeline,
     recommend_strategy,
 )
 
@@ -323,9 +332,7 @@ def get_display_summary(
         limit=1000,
     )
     if not points:
-        raise NotFoundError(
-            "指定日期尚无运行数据", park_id=park_id, day=requested_day.isoformat()
-        )
+        raise NotFoundError("指定日期尚无运行数据", park_id=park_id, day=requested_day.isoformat())
     park_repo = ParkRepository(session)
     peak_reduction = _peak_reduction_or_none(session, park_id, requested_day)
     points = _merge_execution_storage_points(
@@ -342,6 +349,129 @@ def get_display_summary(
     return ok(
         request_id,
         DisplaySummary(park_id=park_id, **aggregate.model_dump()),
+    )
+
+
+@router.get(
+    "/parks/{park_id}/energy-day-view",
+    response_model=Envelope[EnergyDayView],
+)
+def get_energy_day_view(
+    park_id: str,
+    request_id: RequestIdDep,
+    session: SessionDep,
+    clock: ClockDep,
+    day: date = Query(description="能源日视图日期"),
+    slot: str | None = Query(default=None, pattern=r"^([01]\d|2[0-3]):(00|15|30|45)$"),
+) -> Envelope[EnergyDayView]:
+    now = clock.now().astimezone(PARK_TIMEZONE)
+    today = now.date()
+    status: Literal["HISTORY", "TODAY", "FUTURE"] = (
+        "HISTORY" if day < today else "TODAY" if day == today else "FUTURE"
+    )
+    grid = day_grid(day)
+    selected_index = _energy_day_slot_index(slot, status, now, grid)
+    stored = _latest_plan_or_none(session, park_id, day)
+    if stored is None:
+        return ok(
+            request_id,
+            _unavailable_energy_day_view(
+                park_id=park_id,
+                day=day,
+                today=today,
+                status=status,
+                grid=grid,
+                selected_index=selected_index,
+                reason="缺少完整预测或已发布计划",
+            ),
+        )
+
+    snapshot = SnapshotContent.model_validate(stored.snapshot_payload)
+    if (
+        len(snapshot.forecast_load_kw) != POINTS_PER_DAY
+        or len(snapshot.forecast_pv_kw) != POINTS_PER_DAY
+    ):
+        return ok(
+            request_id,
+            _unavailable_energy_day_view(
+                park_id=park_id,
+                day=day,
+                today=today,
+                status=status,
+                grid=grid,
+                selected_index=selected_index,
+                reason="缺少完整预测或已发布计划",
+            ),
+        )
+    if len(stored.plan.points) != POINTS_PER_DAY:
+        return ok(
+            request_id,
+            _unavailable_energy_day_view(
+                park_id=park_id,
+                day=day,
+                today=today,
+                status=status,
+                grid=grid,
+                selected_index=selected_index,
+                reason="缺少完整预测或已发布计划",
+            ),
+        )
+
+    forecast_plan_by_ts = {
+        ts: ForecastPlanValues(
+            load_kw=snapshot.forecast_load_kw[index],
+            pv_kw=snapshot.forecast_pv_kw[index],
+            grid_import_kw=stored.plan.points[index].grid_import_kw,
+            grid_export_kw=stored.plan.points[index].grid_export_kw,
+            storage_power_kw=stored.plan.points[index].storage_power_kw,
+            soc_percent=stored.plan.points[index].planned_soc_percent,
+        )
+        for index, ts in enumerate(grid)
+    }
+    cutoff_index = POINTS_PER_DAY if status == "HISTORY" else 0
+    if status == "TODAY":
+        cutoff_index = sum(ts < now for ts in grid)
+    actual_by_ts = (
+        _energy_day_actual_by_ts(session, park_id, day, grid) if status != "FUTURE" else {}
+    )
+    timeline = build_energy_day_view_timeline(
+        grid=grid,
+        actual_by_ts=actual_by_ts,
+        forecast_plan_by_ts=forecast_plan_by_ts,
+        cutoff_index=cutoff_index,
+    )
+    snapshot_data = aggregate_energy_day_snapshot(
+        timeline=timeline,
+        selected_index=selected_index,
+        storage_capacity_kwh=ParkRepository(session).get_storage_spec(park_id).capacity_kwh,
+        peak_reduction_kw=_peak_reduction_or_none(session, park_id, day),
+    )
+    return ok(
+        request_id,
+        EnergyDayView(
+            park_id=park_id,
+            day=day,
+            today=today,
+            day_status=status,
+            selected_slot_start=snapshot_data.selected_slot_start,
+            as_of=snapshot_data.as_of,
+            selection_source=timeline[selected_index].source,
+            timeline=[
+                EnergyDayTimelinePoint.model_validate(point.model_dump())
+                for point in timeline
+            ],
+            snapshot=EnergyDaySnapshot(
+                **snapshot_data.model_dump(exclude={"selected_slot_start", "as_of", "flow"}),
+                flow=EnergyFlow(
+                    park_id=park_id,
+                    branches=[
+                        EnergyFlowBranch(**branch.model_dump())
+                        for branch in snapshot_data.flow.branches
+                    ],
+                ),
+            ),
+            availability=EnergyDayAvailability(available=True),
+        ),
     )
 
 
@@ -377,9 +507,7 @@ def get_benefit_trend(
             park_id=park_id,
             days=days,
             source="SIMULATION_MILP",
-            simulated_month_net_benefit_yuan=sum(
-                item.benefit.net_benefit_yuan for item in stored
-            ),
+            simulated_month_net_benefit_yuan=sum(item.benefit.net_benefit_yuan for item in stored),
             items=items,
         ),
     )
@@ -479,12 +607,8 @@ def get_strategy_day_view(
         if day_status != "FUTURE"
         else {}
     )
-    load_forecast = _strategy_forecast_values(
-        session, park_id, day, ForecastTarget.LOAD, stored
-    )
-    pv_forecast = _strategy_forecast_values(
-        session, park_id, day, ForecastTarget.PV, stored
-    )
+    load_forecast = _strategy_forecast_values(session, park_id, day, ForecastTarget.LOAD, stored)
+    pv_forecast = _strategy_forecast_values(session, park_id, day, ForecastTarget.PV, stored)
     storage_power_plan = (
         [point.storage_power_kw for point in stored.plan.points]
         if stored is not None
@@ -518,9 +642,7 @@ def get_strategy_day_view(
             ),
             tariff=StrategyTariffCurves(price=_value_curve(grid, tariff_prices)),
             storage=StrategyStorageCurves(
-                power_actual=_actual_curve(
-                    grid, actual_by_ts, "storage_power_kw", cutoff_index
-                ),
+                power_actual=_actual_curve(grid, actual_by_ts, "storage_power_kw", cutoff_index),
                 power_plan=_value_curve(grid, storage_power_plan),
                 soc_actual=_actual_curve(grid, actual_by_ts, "soc_percent", cutoff_index),
                 soc_plan=_value_curve(grid, soc_plan),
@@ -584,6 +706,75 @@ def _strategy_actual_by_ts(
     return {point.ts: point for point in series}
 
 
+def _energy_day_slot_index(
+    slot: str | None,
+    status: Literal["HISTORY", "TODAY", "FUTURE"],
+    now: datetime,
+    grid: list[datetime],
+) -> int:
+    if slot is not None:
+        hour, minute = (int(value) for value in slot.split(":"))
+        return hour * 4 + minute // 15
+    if status == "HISTORY":
+        return POINTS_PER_DAY - 1
+    if status == "FUTURE":
+        return 0
+    completed = sum(ts < now for ts in grid)
+    return max(completed - 1, 0)
+
+
+def _energy_day_actual_by_ts(
+    session: SessionDep,
+    park_id: str,
+    requested_day: date,
+    grid: list[datetime],
+) -> dict[datetime, DisplaySeriesPoint]:
+    actual = _strategy_actual_by_ts(session, park_id, requested_day, POINTS_PER_DAY)
+    ordered = sorted(actual.values(), key=lambda point: point.ts)
+    return {
+        grid[index]: point.model_copy(update={"ts": grid[index]})
+        for index, point in enumerate(ordered[:POINTS_PER_DAY])
+    }
+
+
+def _unavailable_energy_day_view(
+    *,
+    park_id: str,
+    day: date,
+    today: date,
+    status: Literal["HISTORY", "TODAY", "FUTURE"],
+    grid: list[datetime],
+    selected_index: int,
+    reason: str,
+) -> EnergyDayView:
+    timeline = [
+        EnergyDayTimelinePoint(
+            ts=ts,
+            load_kw=0.0,
+            pv_kw=0.0,
+            grid_import_kw=0.0,
+            grid_export_kw=0.0,
+            storage_power_kw=0.0,
+            soc_percent=50.0,
+            source="FORECAST_PLAN",
+        )
+        for ts in grid
+    ]
+    selected = timeline[selected_index]
+    return EnergyDayView(
+        park_id=park_id,
+        day=day,
+        today=today,
+        day_status=status,
+        selected_slot_start=selected.ts,
+        as_of=selected.ts + timedelta(minutes=15),
+        selection_source=selected.source,
+        timeline=timeline,
+        snapshot=None,
+        availability=EnergyDayAvailability(available=False, reason=reason),
+    )
+
+
 def _strategy_forecast_values(
     session: SessionDep,
     park_id: str,
@@ -594,9 +785,7 @@ def _strategy_forecast_values(
     if stored is not None:
         snapshot = SnapshotContent.model_validate(stored.snapshot_payload)
         values = (
-            snapshot.forecast_load_kw
-            if target == ForecastTarget.LOAD
-            else snapshot.forecast_pv_kw
+            snapshot.forecast_load_kw if target == ForecastTarget.LOAD else snapshot.forecast_pv_kw
         )
         return [float(value) for value in values]
 
@@ -613,10 +802,7 @@ def _value_curve(
     values: list[float | None],
 ) -> list[StrategyCurvePoint]:
     padded = values[:POINTS_PER_DAY] + [None] * max(POINTS_PER_DAY - len(values), 0)
-    return [
-        StrategyCurvePoint(ts=ts, value=padded[index])
-        for index, ts in enumerate(grid)
-    ]
+    return [StrategyCurvePoint(ts=ts, value=padded[index]) for index, ts in enumerate(grid)]
 
 
 def _actual_curve(
@@ -628,7 +814,11 @@ def _actual_curve(
     points: list[StrategyCurvePoint] = []
     for index, ts in enumerate(grid):
         actual = actual_by_ts.get(ts)
-        value = float(getattr(actual, field)) if actual is not None and index < cutoff_index else None
+        value = (
+            float(getattr(actual, field))
+            if actual is not None and index < cutoff_index
+            else None
+        )
         points.append(StrategyCurvePoint(ts=ts, value=value))
     return points
 
@@ -676,9 +866,7 @@ def _peak_reduction_or_none(
         ),
         default=0.0,
     )
-    optimized_peak = max(
-        (point.grid_import_kw for point in stored.plan.points), default=0.0
-    )
+    optimized_peak = max((point.grid_import_kw for point in stored.plan.points), default=0.0)
     return max(baseline_peak - optimized_peak, 0.0)
 
 
@@ -744,9 +932,7 @@ def _merge_execution_storage_points(
     ]
     existing_keys = {(point.point_id, point.ts) for point in merged}
     merged.extend(
-        replacement
-        for key, replacement in replacements.items()
-        if key not in existing_keys
+        replacement for key, replacement in replacements.items() if key not in existing_keys
     )
     return merged
 
