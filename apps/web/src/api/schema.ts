@@ -1053,6 +1053,87 @@ export interface components {
             /** Series */
             series: components["schemas"]["DisplaySeriesPoint"][];
         };
+        /** EnergyDayTimelinePoint */
+        EnergyDayTimelinePoint: {
+            /**
+             * Ts
+             * Format: date-time
+             */
+            ts: string;
+            /** Load Kw */
+            load_kw: number;
+            /** Pv Kw */
+            pv_kw: number;
+            /** Grid Import Kw */
+            grid_import_kw: number;
+            /** Grid Export Kw */
+            grid_export_kw: number;
+            /** Storage Power Kw */
+            storage_power_kw: number;
+            /** Soc Percent */
+            soc_percent: number;
+            /** Source */
+            source: "ACTUAL_EXECUTION" | "FORECAST_PLAN";
+        };
+        /** EnergyDaySnapshot */
+        EnergyDaySnapshot: {
+            energy: components["schemas"]["DailyEnergyTotals"];
+            pv_allocation: components["schemas"]["PvAllocation"];
+            indicators: components["schemas"]["DisplayIndicators"];
+            flow: components["schemas"]["EnergyFlow"];
+            /** Pv Kw */
+            pv_kw: number;
+            /** Pv Status */
+            pv_status: string;
+            /** Storage Power Kw */
+            storage_power_kw: number;
+            /** Storage Soc Percent */
+            storage_soc_percent: number;
+            /** Storage Status */
+            storage_status: "CHARGING" | "DISCHARGING" | "IDLE";
+        };
+        /** EnergyDayAvailability */
+        EnergyDayAvailability: {
+            /** Available */
+            available: boolean;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** EnergyDayView */
+        EnergyDayView: {
+            /** Park Id */
+            park_id: string;
+            /**
+             * Day
+             * Format: date
+             */
+            day: string;
+            /**
+             * Today
+             * Format: date
+             */
+            today: string;
+            /** Day Status */
+            day_status: "HISTORY" | "TODAY" | "FUTURE";
+            /** Interval Minutes */
+            interval_minutes: number;
+            /**
+             * Selected Slot Start
+             * Format: date-time
+             */
+            selected_slot_start: string;
+            /**
+             * As Of
+             * Format: date-time
+             */
+            as_of: string;
+            /** Selection Source */
+            selection_source: "ACTUAL_EXECUTION" | "FORECAST_PLAN";
+            /** Timeline */
+            timeline: components["schemas"]["EnergyDayTimelinePoint"][];
+            snapshot: components["schemas"]["EnergyDaySnapshot"] | null;
+            availability: components["schemas"]["EnergyDayAvailability"];
+        };
         /** DisplayWeather */
         DisplayWeather: {
             /** Temperature C */
@@ -1145,6 +1226,13 @@ export interface components {
             /** Request Id */
             request_id: string;
             data?: components["schemas"]["DisplaySummary"] | null;
+            error?: components["schemas"]["ErrorPayload"] | null;
+        };
+        /** Envelope[EnergyDayView] */
+        Envelope_EnergyDayView_: {
+            /** Request Id */
+            request_id: string;
+            data?: components["schemas"]["EnergyDayView"] | null;
             error?: components["schemas"]["ErrorPayload"] | null;
         };
         /** Envelope[EnergyFlow] */

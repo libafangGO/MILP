@@ -95,6 +95,41 @@ class DisplaySummary(BaseModel):
     series: list[DisplaySeriesPoint]
 
 
+class EnergyDayTimelinePoint(DisplaySeriesPoint):
+    source: Literal["ACTUAL_EXECUTION", "FORECAST_PLAN"]
+
+
+class EnergyDaySnapshot(BaseModel):
+    energy: DailyEnergyTotals
+    pv_allocation: PvAllocation
+    indicators: DisplayIndicators
+    flow: EnergyFlow
+    pv_kw: float
+    pv_status: str
+    storage_power_kw: float
+    storage_soc_percent: float
+    storage_status: Literal["CHARGING", "DISCHARGING", "IDLE"]
+
+
+class EnergyDayAvailability(BaseModel):
+    available: bool
+    reason: str | None = None
+
+
+class EnergyDayView(BaseModel):
+    park_id: str
+    day: date
+    today: date
+    day_status: Literal["HISTORY", "TODAY", "FUTURE"]
+    interval_minutes: int = 15
+    selected_slot_start: datetime
+    as_of: datetime
+    selection_source: Literal["ACTUAL_EXECUTION", "FORECAST_PLAN"]
+    timeline: list[EnergyDayTimelinePoint]
+    snapshot: EnergyDaySnapshot | None
+    availability: EnergyDayAvailability
+
+
 class BenefitTrendItem(BaseModel):
     period_start: date
     plan_id: str

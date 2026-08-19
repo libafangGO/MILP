@@ -411,6 +411,7 @@ class Scenario:
 | GET | `/parks/{id}/overview` | 驾驶舱概览 | viewer | ✅ |
 | GET | `/parks/{id}/energy-flow` | 当前能源流 | viewer | ✅ |
 | GET | `/parks/{id}/display-summary` | 大屏当日天气、能源累计与 96 点运行序列 | viewer | ✅ |
+| GET | `/parks/{id}/energy-day-view` | 能源页按日期与 15 分钟区间返回统一时间线和快照 | viewer | ⚪ 契约冻结，路由后续 |
 | GET | `/parks/{id}/strategy-recommendation` | 四类实验策略的确定性推荐与已有结果 | viewer | ✅ |
 | GET | `/parks/{id}/strategy-day-view` | 策略页按历史/今日/明日组织的预测、实际与计划曲线 | viewer | ✅ |
 | POST | `/forecasts/runs` | 创建预测任务 | algorithm_engineer | ⚪ S1-05 |
@@ -451,7 +452,20 @@ class Scenario:
 - `OptimizationDetailResponse` 必须返回 `objective_profile`，用于页面按策略归组计划。
 - `/parks/{id}/strategy-day-view?day=YYYY-MM-DD` 返回 `day_status=HISTORY/TODAY/FUTURE`、`cutoff_index`、负荷/光伏/电价/储能曲线；历史日实际曲线完整，今日实际曲线只到当前 15 分钟时点，未来日实际曲线为 `null`，前端不得补值。
 
-### 5.2.2 接入点契约（真实数据入口）
+### 5.2.2 能源日视图只读契约
+
+`GET /parks/{park_id}/energy-day-view?day=YYYY-MM-DD&slot=HH:MM` 返回能源页单日统一视图。该接口只读，不创建、不发布、不重算计划。
+
+- `slot` 表示 15 分钟区间起点，只接受 `00:00` 到 `23:45` 的 15 分钟对齐值；`05:00` 表示 `[05:00, 05:15)`。
+- `selected_slot_start` 等于被选区间起点；`as_of = selected_slot_start + 15 min`，二者均为带时区的 ISO 8601 时间戳。
+- 基础 `timeline` 恒为 96 个 15 分钟点，不得加入用于图形封口的第 97 点，也不得返回 95 或 97 点。
+- `day_status` 只能为 `HISTORY`、`TODAY`、`FUTURE`；`selection_source` 与每个时间线点的 `source` 只能为 `ACTUAL_EXECUTION` 或 `FORECAST_PLAN`。
+- 历史已发生数据使用实测遥测与执行回放，来源标记为 `ACTUAL_EXECUTION`；未来或未发生区间使用预测与已发布 MILP 计划，来源标记为 `FORECAST_PLAN`。
+- 今日视图按后端 Clock 切分已发生和未发生区间；前端不得用浏览器时间自行切分，也不得把预测值标记成实测值。
+- `snapshot` 是截至 `as_of` 的后端权威聚合，包含累计电量、光伏去向、指标、能流、光伏状态和储能状态；前端只展示这些字段，不复算权威能量、收益或能量平衡。
+- 缺少完整预测、已发布计划或执行回放时，返回 `availability.available=false` 与可读 `reason`；不可用时 `snapshot=null`，前端显示空态，不用展示假设填充。
+
+### 5.2.3 接入点契约（真实数据入口）
 
 这两组接口是使用方接入真实电价与真实园区数据的唯一入口，行为已由契约测试锁定。
 

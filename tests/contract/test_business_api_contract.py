@@ -160,6 +160,23 @@ def test_display_summary_merges_published_milp_execution_storage_curve(
     assert len(set(round(value, 3) for value in soc_values)) > 1
 
 
+def test_energy_day_view_contract_returns_96_slots_and_selection_metadata(
+    client: TestClient,
+) -> None:
+    response = client.get(
+        "/api/v1/parks/park_demo_001/energy-day-view",
+        params={"day": "2026-08-19", "slot": "05:00"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()["data"]
+    assert body["day_status"] == "TODAY"
+    assert body["selected_slot_start"].endswith("05:00:00+02:00")
+    assert body["as_of"].endswith("05:15:00+02:00")
+    assert len(body["timeline"]) == 96
+    assert body["interval_minutes"] == 15
+
+
 def test_benefit_trend_uses_persisted_milp_results(client: TestClient) -> None:
     created = _create_optimization_run(client)
 
