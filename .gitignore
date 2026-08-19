@@ -26,6 +26,7 @@ apps/web/dist/
 sample-data/generated/
 data/external/citylearn/*/
 !data/external/citylearn/README.md
+data/external/entsoe/*.csv
 artifacts/
 *.log
 
@@ -41,3 +42,4 @@ artifacts/
 
 # 独立前端项目（不纳入版本管理）
 Smart Solar/
+.worktrees/
