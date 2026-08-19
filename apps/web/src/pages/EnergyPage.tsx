@@ -1,7 +1,9 @@
 import ReactECharts from "echarts-for-react";
-import { Gauge, Coins, TrendingUp, PlugZap } from "lucide-react";
-import type { DashboardData } from "../api/types";
-import { chartColors, formatKwh, formatPercent, formatYuan, timeLabelOf } from "../isolarModel";
+import { CalendarDays, ChevronLeft, ChevronRight, Gauge, PlugZap, RefreshCw, TrendingUp } from "lucide-react";
+import type { ReactNode } from "react";
+import type { DashboardData, EnergyDaySnapshot, EnergyDayTimelinePoint, EnergyDayView } from "../api/types";
+import { useEnergyDayView } from "../hooks/useEnergyDayView";
+import { chartColors, formatKwh, formatPercent, formatKw, timeLabelOf } from "../isolarModel";
 
 const axisLabelStyle = { color: "#8b9099", fontSize: 10 };
 const splitLineStyle = { lineStyle: { color: "rgba(255,255,255,.08)", type: "dashed" as const } };
@@ -9,11 +11,21 @@ const axisLineStyle = { lineStyle: { color: "rgba(255,255,255,.15)" } };
 
 const EmptyHint = ({ text }: { text: string }) => <div className="empty-hint">{text}</div>;
 
-const Panel = ({ title, note, children, className = "" }: { title: string; note?: string; children: React.ReactNode; className?: string }) => (
+const Panel = ({
+  title,
+  note,
+  children,
+  className = ""
+}: {
+  title: string;
+  note?: ReactNode;
+  children: ReactNode;
+  className?: string;
+}) => (
   <section className={`energy-panel ${className}`}>
     <header className="energy-panel-head">
       <h2>{title}</h2>
-      {note && <span>{note}</span>}
+      {note && <div className="energy-panel-note">{note}</div>}
     </header>
     {children}
   </section>
@@ -37,227 +49,411 @@ const StatRows = ({ rows, dotColors }: { rows: Array<{ label: string; value: str
 );
 
 export const EnergyPage = ({ data }: { data: DashboardData }) => {
-  const { display, overview } = data;
-  const { energy, pv_allocation: allocation, indicators, series } = display;
-  const storageBranch = data.flow.branches.find((branch) => branch.id === "storage_to_bus");
-  const storageState = !storageBranch || storageBranch.power_kw <= 1e-6
-    ? "待机"
-    : storageBranch.direction === "CHARGE" ? "充电中" : "放电中";
-  const pvAsset = data.assets.items.find((asset) => asset.type === "PV");
+  const today = data.clock.now.slice(0, 10);
+  const { data: energyDayView, error, loading, selection, refresh, selectDay, selectSlot } =
+    useEnergyDayView(data.park.id, today);
+  const timeline = energyDayView?.timeline ?? [];
+  const snapshot = energyDayView?.snapshot ?? null;
+  const selectedSlot = energyDayView ? timeLabelOf(energyDayView.selected_slot_start) : selection.selectedSlotStart;
+  const sourceLabelText = energyDayView ? dayViewSourceLabel(energyDayView) : "加载中";
+  const note = energyDayView
+    ? `${dayStatusLabel(energyDayView.day_status)} · ${sourceLabelText} · 截至 ${timeLabelOf(energyDayView.as_of)}`
+    : "正在加载统一快照";
+  const chartEvents = {
+    click: (params: { dataIndex?: number }) => {
+      const point = params.dataIndex == null ? undefined : timeline[params.dataIndex];
+      if (point) selectSlot(timeLabelOf(point.ts));
+    }
+  };
+  const unavailableReason = energyDayView?.availability.available === false
+    ? energyDayView.availability.reason ?? "所选日期缺少完整预测或已发布计划"
+    : null;
 
   return (
     <section className="energy-layout">
+      <div className="energy-day-toolbar">
+        <div className="energy-date-controls">
+          <button type="button" aria-label="前一日" title="前一日" onClick={() => selectDay(addDays(selection.day, -1))}>
+            <ChevronLeft size={15} />
+          </button>
+          <input
+            type="date"
+            value={selection.day}
+            onChange={(event) => selectDay(event.target.value)}
+          />
+          <button type="button" aria-label="今日" title="今日" onClick={() => selectDay(today)}>
+            <CalendarDays size={15} />
+          </button>
+          <button type="button" aria-label="后一日" title="后一日" onClick={() => selectDay(addDays(selection.day, 1))}>
+            <ChevronRight size={15} />
+          </button>
+          <button type="button" aria-label="刷新" title="刷新" onClick={() => void refresh()}>
+            <RefreshCw size={15} />
+          </button>
+        </div>
+        <div className="energy-source-strip">
+          <span>{selection.day}</span>
+          <strong>{selectedSlot ?? "--:--"}</strong>
+          <em>{sourceLabelText}</em>
+          {selection.hasManualSelection && <em>手动选点</em>}
+        </div>
+      </div>
+
+      {error && <div className="energy-error">能源日视图加载失败：{error}</div>}
+
       <div className="energy-top">
-        <Panel title="今日能源协同运行" note="今日实时 · 15min更新" className="energy-realtime">
-          {series.length === 0 ? <EmptyHint text="仿真日暂无时序数据" /> : (
+        <Panel title="能源协同运行" note={note} className="energy-realtime">
+          {loading && timeline.length === 0 && <EmptyHint text="能源日视图加载中" />}
+          {!loading && timeline.length === 0 && <EmptyHint text={unavailableReason ?? "所选日期暂无时序数据"} />}
+          {timeline.length > 0 && (
             <>
               <div className="energy-chart energy-chart-power">
-                <ReactECharts option={makePowerOption(data)} style={{ height: "100%", width: "100%" }} />
+                <ReactECharts
+                  option={makePowerOption(timeline, selectedSlot)}
+                  onEvents={chartEvents}
+                  style={{ height: "100%", width: "100%" }}
+                />
               </div>
               <div className="energy-chart energy-chart-soc">
-                <ReactECharts option={makeSocOption(data)} style={{ height: "100%", width: "100%" }} />
+                <ReactECharts
+                  option={makeSocOption(
+                    timeline,
+                    selectedSlot,
+                    data.configuration.storage_spec.soc_min_percent,
+                    data.configuration.storage_spec.soc_max_percent
+                  )}
+                  onEvents={chartEvents}
+                  style={{ height: "100%", width: "100%" }}
+                />
               </div>
             </>
           )}
         </Panel>
 
-        <Panel title="今日能量流向" note={`截至 ${timeLabelOf(display.as_of)}`} className="energy-flow">
-          <p className="energy-subnote">今日累计（后端积分口径）</p>
-          <div className="flow-headline">
-            <span>光伏 <strong>{formatKwh(energy.pv_generation_kwh)}</strong></span>
-            <span>自用率 <strong>{formatPercent(indicators.pv_self_use_rate_percent)}</strong></span>
-          </div>
-          <ul className="flow-list">
-            <li><i className="dot pv" />光伏<b>→</b>园区负荷 / 储能充电 / 上网</li>
-            <li><i className="dot grid" />电网 <strong>{formatKwh(energy.grid_import_kwh)}</strong><b>→</b>园区负荷</li>
-            <li><i className="dot es" />储能放电 <strong>{formatKwh(energy.storage_discharge_kwh)}</strong><b>→</b>园区负荷</li>
-          </ul>
-          <ul className="flow-totals">
-            <li>园区负荷 <strong>{formatKwh(energy.load_kwh)}</strong></li>
-            <li>储能充电 <strong>{formatKwh(energy.storage_charge_kwh)}</strong></li>
-            <li>上网 <strong>{formatKwh(energy.grid_export_kwh)}</strong></li>
-          </ul>
-          <div className="energy-chart energy-chart-sankey">
-            {energy.pv_generation_kwh <= 0 && energy.grid_import_kwh <= 0
-              ? <EmptyHint text="当日暂无能流数据" />
-              : <ReactECharts option={makeSankeyOption(data)} style={{ height: "100%", width: "100%" }} />}
-          </div>
+        <Panel title="能源流向快照" note={snapshot ? sourceLabelText : "不可用"} className="energy-flow">
+          {!snapshot && <EmptyHint text={unavailableReason ?? "暂无统一快照"} />}
+          {snapshot && (
+            <>
+              <p className="energy-subnote">截至所选区间结束的后端聚合</p>
+              <div className="flow-headline">
+                <span>光伏 <strong>{formatKwh(snapshot.energy.pv_generation_kwh)}</strong></span>
+                <span>自用率 <strong>{formatPercent(snapshot.indicators.pv_self_use_rate_percent)}</strong></span>
+              </div>
+              <ul className="flow-list">
+                {snapshot.flow.branches.map((branch) => (
+                  <li key={branch.id}>
+                    <i className={`dot ${flowDotClass(branch.id)}`} />
+                    {flowNodeLabel(branch.from_node)}
+                    <strong>{formatKw(branch.power_kw)}</strong>
+                    <b>→</b>
+                    {flowNodeLabel(branch.to_node)}
+                  </li>
+                ))}
+              </ul>
+              <ul className="flow-totals">
+                <li>园区负荷 <strong>{formatKwh(snapshot.energy.load_kwh)}</strong></li>
+                <li>储能充电 <strong>{formatKwh(snapshot.energy.storage_charge_kwh)}</strong></li>
+                <li>上网 <strong>{formatKwh(snapshot.energy.grid_export_kwh)}</strong></li>
+              </ul>
+              <div className="energy-chart energy-chart-sankey">
+                {snapshot.flow.branches.length === 0
+                  ? <EmptyHint text="所选区间暂无流向功率" />
+                  : <ReactECharts option={makeSankeyOption(snapshot)} style={{ height: "100%", width: "100%" }} />}
+              </div>
+            </>
+          )}
         </Panel>
       </div>
 
       <div className="energy-bottom">
         <Panel title="光伏运行概况">
-          <StatRows rows={[
-            { label: "当前出力", value: overview.pv_kw.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kW" },
-            { label: "今日发电", value: energy.pv_generation_kwh.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kWh" },
-            { label: "峰值功率", value: indicators.peak_pv_kw.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kW" },
-            { label: "峰值时刻", value: indicators.peak_pv_at ? timeLabelOf(indicators.peak_pv_at) : "—" },
-            { label: "当前状态", value: pvAsset?.status === "NORMAL" ? "正常" : pvAsset?.status ?? "—" }
-          ]} />
+          {!snapshot ? <EmptyHint text={unavailableReason ?? "暂无光伏快照"} /> : (
+            <StatRows rows={[
+              { label: "所选出力", value: numberText(snapshot.pv_kw), unit: "kW" },
+              { label: "累计发电", value: numberText(snapshot.energy.pv_generation_kwh), unit: "kWh" },
+              { label: "峰值功率", value: numberText(snapshot.indicators.peak_pv_kw), unit: "kW" },
+              { label: "峰值时刻", value: snapshot.indicators.peak_pv_at ? timeLabelOf(snapshot.indicators.peak_pv_at) : "—" },
+              { label: "当前状态", value: snapshot.pv_status }
+            ]} />
+          )}
         </Panel>
 
         <Panel title="光伏去向">
-          <div className="split-row">
-            <StatRows
-              rows={[
-                { label: "直接供负荷", value: allocation.direct_load_kwh.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kWh" },
-                { label: "储能充电", value: allocation.storage_charge_kwh.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kWh" },
-                { label: "电网上网", value: allocation.grid_export_kwh.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kWh" },
-                { label: "未利用", value: allocation.curtailed_kwh.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kWh" }
-              ]}
-              dotColors={[chartColors.load, chartColors.storage, chartColors.grid, "#8b9099"]}
-            />
-            <div className="split-chart">
-              {energy.pv_generation_kwh <= 0
-                ? <EmptyHint text="当日暂无发电" />
-                : <ReactECharts option={makePvShareOption(data)} style={{ height: "100%", width: "100%" }} />}
+          {!snapshot ? <EmptyHint text={unavailableReason ?? "暂无光伏去向"} /> : (
+            <div className="split-row">
+              <StatRows
+                rows={[
+                  { label: "直接供负荷", value: numberText(snapshot.pv_allocation.direct_load_kwh), unit: "kWh" },
+                  { label: "储能充电", value: numberText(snapshot.pv_allocation.storage_charge_kwh), unit: "kWh" },
+                  { label: "电网上网", value: numberText(snapshot.pv_allocation.grid_export_kwh), unit: "kWh" },
+                  { label: "未利用", value: numberText(snapshot.pv_allocation.curtailed_kwh), unit: "kWh" }
+                ]}
+                dotColors={[chartColors.load, chartColors.storage, chartColors.grid, "#8b9099"]}
+              />
+              <div className="split-chart">
+                {snapshot.energy.pv_generation_kwh <= 0
+                  ? <EmptyHint text="所选窗口暂无发电" />
+                  : <ReactECharts option={makePvShareOption(snapshot)} style={{ height: "100%", width: "100%" }} />}
+              </div>
             </div>
-          </div>
+          )}
         </Panel>
 
         <Panel title="储能运行概况">
-          <div className="split-row">
-            <StatRows rows={[
-              { label: "当前SOC", value: overview.soc_percent.toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "%" },
-              { label: "当前状态", value: storageState },
-              { label: "当前功率", value: (storageBranch ? (storageBranch.direction === "CHARGE" ? -1 : 1) * storageBranch.power_kw : 0).toLocaleString("zh-CN", { maximumFractionDigits: 1 }), unit: "kW" },
-              { label: "今日循环", value: indicators.equivalent_cycles.toLocaleString("zh-CN", { maximumFractionDigits: 2 }), unit: "次" }
-            ]} />
-            <div className="split-chart soc-ring">
-              <ReactECharts option={makeSocRingOption(overview.soc_percent)} style={{ height: "100%", width: "100%" }} />
-              <span className="soc-ring-value">{Math.round(overview.soc_percent)}<small>%</small></span>
+          {!snapshot ? <EmptyHint text={unavailableReason ?? "暂无储能快照"} /> : (
+            <div className="split-row">
+              <StatRows rows={[
+                { label: "所选SOC", value: numberText(snapshot.storage_soc_percent), unit: "%" },
+                { label: "当前状态", value: storageStatusLabel(snapshot.storage_status) },
+                { label: "所选功率", value: numberText(snapshot.storage_power_kw), unit: "kW" },
+                { label: "累计循环", value: snapshot.indicators.equivalent_cycles.toLocaleString("zh-CN", { maximumFractionDigits: 2 }), unit: "次" }
+              ]} />
+              <div className="split-chart soc-ring">
+                <ReactECharts option={makeSocRingOption(snapshot.storage_soc_percent)} style={{ height: "100%", width: "100%" }} />
+                <span className="soc-ring-value">{Math.round(snapshot.storage_soc_percent)}<small>%</small></span>
+              </div>
             </div>
-          </div>
+          )}
         </Panel>
 
         <Panel title="储能作用">
-          <ul className="benefit-grid">
-            <li>
-              <Gauge size={18} />
-              <span>削峰贡献</span>
-              <strong>{indicators.peak_reduction_kw != null ? indicators.peak_reduction_kw.toLocaleString("zh-CN", { maximumFractionDigits: 1 }) : "—"}<small> kW</small></strong>
-            </li>
-            <li>
-              <Coins size={18} />
-              <span>最新计划净收益</span>
-              <strong>{overview.net_benefit_yuan != null ? formatYuan(overview.net_benefit_yuan) : "—"}</strong>
-            </li>
-            <li>
-              <TrendingUp size={18} />
-              <span>光伏自用率</span>
-              <strong>{formatPercent(indicators.pv_self_use_rate_percent)}</strong>
-            </li>
-            <li>
-              <PlugZap size={18} />
-              <span>电网依赖率</span>
-              <strong>{formatPercent(indicators.grid_dependence_rate_percent)}</strong>
-            </li>
-          </ul>
+          {!snapshot ? <EmptyHint text={unavailableReason ?? "暂无储能作用快照"} /> : (
+            <ul className="benefit-grid">
+              <li>
+                <Gauge size={18} />
+                <span>削峰贡献</span>
+                <strong>{snapshot.indicators.peak_reduction_kw != null ? numberText(snapshot.indicators.peak_reduction_kw) : "—"}<small> kW</small></strong>
+              </li>
+              <li>
+                <TrendingUp size={18} />
+                <span>累计放电</span>
+                <strong>{numberText(snapshot.energy.storage_discharge_kwh)}<small> kWh</small></strong>
+              </li>
+              <li>
+                <PlugZap size={18} />
+                <span>光伏自用率</span>
+                <strong>{formatPercent(snapshot.indicators.pv_self_use_rate_percent)}</strong>
+              </li>
+              <li>
+                <PlugZap size={18} />
+                <span>电网依赖率</span>
+                <strong>{formatPercent(snapshot.indicators.grid_dependence_rate_percent)}</strong>
+              </li>
+            </ul>
+          )}
         </Panel>
       </div>
     </section>
   );
 };
 
-const seriesXAxis = (data: DashboardData) => ({
+const addDays = (yyyyMmDd: string, days: number): string => {
+  const [year, month, day] = yyyyMmDd.split("-").map(Number);
+  const value = new Date(Date.UTC(year, month - 1, day + days));
+  return value.toISOString().slice(0, 10);
+};
+
+const numberText = (value: number): string =>
+  value.toLocaleString("zh-CN", { maximumFractionDigits: 1 });
+
+const integerText = (value: unknown): string => {
+  const numeric = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(numeric) ? Math.round(numeric).toLocaleString("zh-CN") : "";
+};
+
+const dayStatusLabel = (status: EnergyDayView["day_status"]): string => {
+  if (status === "HISTORY") return "历史";
+  if (status === "TODAY") return "今日";
+  return "次日";
+};
+
+const dayViewSourceLabel = (view: EnergyDayView): string => {
+  const sources = new Set(view.timeline.map((point) => point.source));
+  if (sources.size > 1) return "实测/执行 + 预测/计划";
+  return sourceLabel(view.selection_source);
+};
+
+const sourceLabel = (source: EnergyDayTimelinePoint["source"]): string =>
+  source === "ACTUAL_EXECUTION" ? "实测/执行" : "预测/计划";
+
+const storageStatusLabel = (status: EnergyDaySnapshot["storage_status"]): string => {
+  if (status === "CHARGING") return "充电中";
+  if (status === "DISCHARGING") return "放电中";
+  return "待机";
+};
+
+const flowNodeLabel = (node: string): string => ({
+  pv: "光伏",
+  grid: "电网",
+  storage: "储能",
+  bus: "交流母线",
+  load: "园区负荷"
+}[node] ?? node);
+
+const flowDotClass = (branchId: string): string => {
+  if (branchId.startsWith("pv")) return "pv";
+  if (branchId.startsWith("grid")) return "grid";
+  return "es";
+};
+
+const selectedMarkLine = (selectedSlot: string | null | undefined) =>
+  selectedSlot
+    ? {
+        symbol: "none",
+        silent: true,
+        label: { show: false },
+        lineStyle: { color: "rgba(255,255,255,.35)", width: 1 },
+        data: [{ xAxis: selectedSlot }]
+      }
+    : undefined;
+
+const seriesXAxis = (timeline: EnergyDayTimelinePoint[]) => ({
   type: "category" as const,
-  data: data.display.series.map((point) => timeLabelOf(point.ts)),
+  data: timeline.map((point) => timeLabelOf(point.ts)),
   axisLabel: { ...axisLabelStyle, interval: 15 },
   axisLine: axisLineStyle,
   splitLine: { show: false }
 });
 
-const makePowerOption = (data: DashboardData) => ({
+const sourceSeries = (
+  timeline: EnergyDayTimelinePoint[],
+  key: "load_kw" | "pv_kw" | "grid_import_kw" | "soc_percent",
+  source: EnergyDayTimelinePoint["source"]
+): Array<number | null> =>
+  timeline.map((point) => point.source === source ? point[key] : null);
+
+const lineSeries = (
+  name: string,
+  data: Array<number | null>,
+  color: string,
+  dashed: boolean,
+  selectedSlot?: string | null
+) => ({
+  name,
+  type: "line",
+  showSymbol: false,
+  connectNulls: false,
+  lineStyle: { width: dashed ? 1.4 : 1.8, color, type: dashed ? "dashed" : "solid" },
+  areaStyle: name.startsWith("光伏") && !dashed ? { color: "rgba(165,107,232,.14)" } : undefined,
+  markLine: selectedMarkLine(selectedSlot),
+  data
+});
+
+const makePowerOption = (timeline: EnergyDayTimelinePoint[], selectedSlot: string | null | undefined) => ({
   backgroundColor: "transparent",
   color: [chartColors.load, chartColors.pv, chartColors.grid, chartColors.storage],
-  tooltip: { trigger: "axis" },
-  legend: { top: 0, right: 0, itemWidth: 10, itemHeight: 3, itemGap: 14, textStyle: { color: "#a8adb8", fontSize: 10 }, data: ["负荷", "光伏", "电网", "储能功率"] },
-  grid: { top: 26, left: 44, right: 10, bottom: 24 },
-  xAxis: seriesXAxis(data),
+  tooltip: { trigger: "axis", valueFormatter: integerText },
+  legend: {
+    top: 0,
+    right: 0,
+    itemWidth: 10,
+    itemHeight: 3,
+    itemGap: 10,
+    textStyle: { color: "#a8adb8", fontSize: 10 }
+  },
+  grid: { top: 30, left: 44, right: 10, bottom: 24 },
+  xAxis: seriesXAxis(timeline),
   yAxis: { type: "value", name: "kW", nameTextStyle: axisLabelStyle, axisLabel: axisLabelStyle, splitLine: splitLineStyle },
   series: [
-    { name: "负荷", type: "line", showSymbol: false, lineStyle: { width: 1.6 }, data: data.display.series.map((p) => p.load_kw) },
-    { name: "光伏", type: "line", showSymbol: false, lineStyle: { width: 1.6 }, areaStyle: { color: "rgba(165,107,232,.16)" }, data: data.display.series.map((p) => p.pv_kw) },
-    { name: "电网", type: "line", showSymbol: false, lineStyle: { width: 1.6 }, data: data.display.series.map((p) => p.grid_import_kw) },
-    { name: "储能功率", type: "bar", barWidth: 5, itemStyle: { color: chartColors.storage }, data: data.display.series.map((p) => p.storage_power_kw) }
+    lineSeries("负荷 实测", sourceSeries(timeline, "load_kw", "ACTUAL_EXECUTION"), chartColors.load, false, selectedSlot),
+    lineSeries("负荷 预测", sourceSeries(timeline, "load_kw", "FORECAST_PLAN"), chartColors.load, true),
+    lineSeries("光伏 实测", sourceSeries(timeline, "pv_kw", "ACTUAL_EXECUTION"), chartColors.pv, false),
+    lineSeries("光伏 预测", sourceSeries(timeline, "pv_kw", "FORECAST_PLAN"), chartColors.pv, true),
+    lineSeries("电网 实测", sourceSeries(timeline, "grid_import_kw", "ACTUAL_EXECUTION"), chartColors.grid, false),
+    lineSeries("电网 预测", sourceSeries(timeline, "grid_import_kw", "FORECAST_PLAN"), chartColors.grid, true),
+    {
+      name: "储能功率",
+      type: "bar",
+      barWidth: 5,
+      itemStyle: { color: chartColors.storage },
+      data: timeline.map((point) => point.storage_power_kw)
+    }
   ]
 });
 
-const makeSocOption = (data: DashboardData) => ({
+const makeSocOption = (
+  timeline: EnergyDayTimelinePoint[],
+  selectedSlot: string | null | undefined,
+  socMin: number,
+  socMax: number
+) => ({
   backgroundColor: "transparent",
-  tooltip: { trigger: "axis" },
+  tooltip: { trigger: "axis", valueFormatter: integerText },
   grid: { top: 26, left: 44, right: 10, bottom: 24 },
-  xAxis: seriesXAxis(data),
+  xAxis: seriesXAxis(timeline),
   yAxis: {
     type: "value",
     name: "SOC",
     nameTextStyle: axisLabelStyle,
-    min: data.configuration.storage_spec.soc_min_percent,
-    max: data.configuration.storage_spec.soc_max_percent,
+    min: socMin,
+    max: socMax,
     axisLabel: axisLabelStyle,
     splitLine: splitLineStyle
   },
   series: [
-    { name: "SOC", type: "line", showSymbol: false, lineStyle: { width: 1.8, color: chartColors.storage }, areaStyle: { color: "rgba(32,209,111,.12)" }, data: data.display.series.map((p) => p.soc_percent) }
+    lineSeries("SOC 实测", sourceSeries(timeline, "soc_percent", "ACTUAL_EXECUTION"), chartColors.storage, false, selectedSlot),
+    lineSeries("SOC 计划", sourceSeries(timeline, "soc_percent", "FORECAST_PLAN"), chartColors.storage, true)
   ]
 });
 
-const makeSankeyOption = (data: DashboardData) => {
-  const { energy, pv_allocation: allocation } = data.display;
-  const links = [
-    { source: "光伏", target: "园区负荷", value: +allocation.direct_load_kwh.toFixed(2) },
-    { source: "光伏", target: "储能充电", value: +allocation.storage_charge_kwh.toFixed(2) },
-    { source: "光伏", target: "上网", value: +allocation.grid_export_kwh.toFixed(2) },
-    { source: "光伏", target: "未利用", value: +allocation.curtailed_kwh.toFixed(2) },
-    { source: "电网", target: "园区负荷", value: +energy.grid_import_kwh.toFixed(2) },
-    { source: "储能放电", target: "园区负荷", value: +energy.storage_discharge_kwh.toFixed(2) }
-  ].filter((link) => link.value > 0);
+const makeSankeyOption = (snapshot: EnergyDaySnapshot) => {
+  const links = snapshot.flow.branches
+    .filter((branch) => branch.power_kw > 0)
+    .map((branch) => ({
+      source: flowNodeLabel(branch.from_node),
+      target: flowNodeLabel(branch.to_node),
+      value: +branch.power_kw.toFixed(2)
+    }));
+  const nodes = Array.from(new Set(links.flatMap((link) => [link.source, link.target])))
+    .map((name) => ({ name, itemStyle: { color: flowColor(name) } }));
   return {
     backgroundColor: "transparent",
-    tooltip: { trigger: "item", valueFormatter: (value: number) => formatKwh(value) },
+    tooltip: { trigger: "item", valueFormatter: (value: number) => `${integerText(value)} kW` },
     series: [{
       type: "sankey",
-      left: 4, right: 72, top: 6, bottom: 6,
-      nodeWidth: 9, nodeGap: 12, draggable: false,
+      left: 4,
+      right: 72,
+      top: 6,
+      bottom: 6,
+      nodeWidth: 9,
+      nodeGap: 12,
+      draggable: false,
       label: { color: "#c7cbd4", fontSize: 10 },
       lineStyle: { color: "gradient", opacity: 0.32, curveness: 0.5 },
       itemStyle: { borderWidth: 0 },
       emphasis: { focus: "adjacency" },
-      data: [
-        { name: "光伏", itemStyle: { color: chartColors.pv } },
-        { name: "电网", itemStyle: { color: chartColors.grid } },
-        { name: "储能放电", itemStyle: { color: chartColors.storage } },
-        { name: "园区负荷", itemStyle: { color: chartColors.load } },
-        { name: "储能充电", itemStyle: { color: "#1a9e5c" } },
-        { name: "上网", itemStyle: { color: "#8b9099" } },
-        { name: "未利用", itemStyle: { color: "#4c525c" } }
-      ],
+      data: nodes,
       links
     }]
   };
 };
 
-const makePvShareOption = (data: DashboardData) => {
-  const allocation = data.display.pv_allocation;
-  return {
-    backgroundColor: "transparent",
-    color: [chartColors.load, chartColors.storage, chartColors.grid, "#8b9099"],
-    tooltip: { trigger: "item", valueFormatter: (value: number) => formatKwh(value) },
-    series: [{
-      type: "pie",
-      radius: ["58%", "80%"],
-      center: ["50%", "50%"],
-      label: { show: false },
-      itemStyle: { borderColor: "#181b21", borderWidth: 2 },
-      data: [
-        { name: "直接供负荷", value: +allocation.direct_load_kwh.toFixed(2) },
-        { name: "储能充电", value: +allocation.storage_charge_kwh.toFixed(2) },
-        { name: "电网上网", value: +allocation.grid_export_kwh.toFixed(2) },
-        { name: "未利用", value: +allocation.curtailed_kwh.toFixed(2) }
-      ]
-    }]
-  };
+const flowColor = (name: string): string => {
+  if (name === "光伏") return chartColors.pv;
+  if (name === "电网") return chartColors.grid;
+  if (name === "储能") return chartColors.storage;
+  if (name === "园区负荷") return chartColors.load;
+  return "#8b9099";
 };
+
+const makePvShareOption = (snapshot: EnergyDaySnapshot) => ({
+  backgroundColor: "transparent",
+  color: [chartColors.load, chartColors.storage, chartColors.grid, "#8b9099"],
+  tooltip: { trigger: "item", valueFormatter: (value: number) => formatKwh(value) },
+  series: [{
+    type: "pie",
+    radius: ["58%", "80%"],
+    center: ["50%", "50%"],
+    label: { show: false },
+    itemStyle: { borderColor: "#181b21", borderWidth: 2 },
+    data: [
+      { name: "直接供负荷", value: +snapshot.pv_allocation.direct_load_kwh.toFixed(2) },
+      { name: "储能充电", value: +snapshot.pv_allocation.storage_charge_kwh.toFixed(2) },
+      { name: "电网上网", value: +snapshot.pv_allocation.grid_export_kwh.toFixed(2) },
+      { name: "未利用", value: +snapshot.pv_allocation.curtailed_kwh.toFixed(2) }
+    ]
+  }]
+});
 
 const makeSocRingOption = (soc: number) => ({
   backgroundColor: "transparent",

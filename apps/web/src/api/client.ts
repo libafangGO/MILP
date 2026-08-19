@@ -4,6 +4,7 @@ import type {
   DashboardData,
   DisplaySummary,
   DynamicTariff,
+  EnergyDayView,
   EnergyFlow,
   BenefitTrend,
   ForecastRunDetail,
@@ -83,6 +84,18 @@ export function loadStrategyRecommendation(
 export function loadDynamicTariff(parkId: string, day: string): Promise<DynamicTariff> {
   return get<DynamicTariff>(
     `/tariffs/dynamic?park_id=${encodeURIComponent(parkId)}&day=${encodeURIComponent(day)}`
+  );
+}
+
+export function loadEnergyDayView(
+  parkId: string,
+  day: string,
+  slot?: string | null
+): Promise<EnergyDayView> {
+  const query = new URLSearchParams({ day });
+  if (slot) query.set("slot", slot);
+  return get<EnergyDayView>(
+    `/parks/${encodeURIComponent(parkId)}/energy-day-view?${query.toString()}`
   );
 }
 
