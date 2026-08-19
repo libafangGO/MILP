@@ -20,7 +20,13 @@ from energy_api.repositories.park_repository import ParkRepository
 from energy_api.repositories.telemetry_repository import TelemetryRepository
 from energy_api.response import Envelope, ok
 from energy_core.errors import NotFoundError
-from energy_core.timegrid import PARK_TIMEZONE, POINTS_PER_DAY, day_grid, fixed_demo_day_grid
+from energy_core.timegrid import (
+    PARK_TIMEZONE,
+    POINTS_PER_DAY,
+    day_grid,
+    fixed_demo_day_grid,
+    validate_day_grid,
+)
 from energy_domain import (
     ForecastTarget,
     ObjectiveProfile,
@@ -416,6 +422,21 @@ def get_energy_day_view(
                 reason="缺少完整预测或已发布计划",
             ),
         )
+    try:
+        validate_day_grid([point.ts for point in stored.plan.points])
+    except ValueError:
+        return ok(
+            request_id,
+            _unavailable_energy_day_view(
+                park_id=park_id,
+                day=day,
+                today=today,
+                status=status,
+                grid=grid,
+                selected_index=selected_index,
+                reason="已发布计划时间网格无效",
+            ),
+        )
 
     forecast_plan_by_ts = {
         ts: ForecastPlanValues(
@@ -457,8 +478,7 @@ def get_energy_day_view(
             as_of=snapshot_data.as_of,
             selection_source=timeline[selected_index].source,
             timeline=[
-                EnergyDayTimelinePoint.model_validate(point.model_dump())
-                for point in timeline
+                EnergyDayTimelinePoint.model_validate(point.model_dump()) for point in timeline
             ],
             snapshot=EnergyDaySnapshot(
                 **snapshot_data.model_dump(exclude={"selected_slot_start", "as_of", "flow"}),
@@ -730,10 +750,11 @@ def _energy_day_actual_by_ts(
     grid: list[datetime],
 ) -> dict[datetime, DisplaySeriesPoint]:
     actual = _strategy_actual_by_ts(session, park_id, requested_day, POINTS_PER_DAY)
-    ordered = sorted(actual.values(), key=lambda point: point.ts)
+    fixed_grid = fixed_demo_day_grid(requested_day)
     return {
-        grid[index]: point.model_copy(update={"ts": grid[index]})
-        for index, point in enumerate(ordered[:POINTS_PER_DAY])
+        grid[index]: actual[fixed_ts].model_copy(update={"ts": grid[index]})
+        for index, fixed_ts in enumerate(fixed_grid)
+        if fixed_ts in actual
     }
 
 
@@ -747,29 +768,16 @@ def _unavailable_energy_day_view(
     selected_index: int,
     reason: str,
 ) -> EnergyDayView:
-    timeline = [
-        EnergyDayTimelinePoint(
-            ts=ts,
-            load_kw=0.0,
-            pv_kw=0.0,
-            grid_import_kw=0.0,
-            grid_export_kw=0.0,
-            storage_power_kw=0.0,
-            soc_percent=50.0,
-            source="FORECAST_PLAN",
-        )
-        for ts in grid
-    ]
-    selected = timeline[selected_index]
+    selected = grid[selected_index]
     return EnergyDayView(
         park_id=park_id,
         day=day,
         today=today,
         day_status=status,
-        selected_slot_start=selected.ts,
-        as_of=selected.ts + timedelta(minutes=15),
-        selection_source=selected.source,
-        timeline=timeline,
+        selected_slot_start=selected,
+        as_of=selected + timedelta(minutes=15),
+        selection_source="FORECAST_PLAN",
+        timeline=[],
         snapshot=None,
         availability=EnergyDayAvailability(available=False, reason=reason),
     )
@@ -815,9 +823,7 @@ def _actual_curve(
     for index, ts in enumerate(grid):
         actual = actual_by_ts.get(ts)
         value = (
-            float(getattr(actual, field))
-            if actual is not None and index < cutoff_index
-            else None
+            float(getattr(actual, field)) if actual is not None and index < cutoff_index else None
         )
         points.append(StrategyCurvePoint(ts=ts, value=value))
     return points

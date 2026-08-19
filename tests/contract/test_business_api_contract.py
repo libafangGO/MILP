@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from datetime import date, timedelta
 
@@ -134,9 +134,7 @@ def test_display_summary_returns_backend_aggregated_daily_energy(client: TestCli
     assert data["indicators"]["pv_self_use_rate_percent"] >= 0
     assert data["indicators"]["grid_dependence_rate_percent"] >= 0
     assert len(data["series"]) == 96
-    assert {"grid_import_kw", "grid_export_kw", "storage_power_kw"} <= set(
-        data["series"][0]
-    )
+    assert {"grid_import_kw", "grid_export_kw", "storage_power_kw"} <= set(data["series"][0])
 
 
 def test_display_summary_merges_published_milp_execution_storage_curve(
@@ -220,9 +218,7 @@ def test_energy_day_view_marks_history_today_future_sources(
 
     assert history_data["day_status"] == "HISTORY"
     assert history_data["selection_source"] == "ACTUAL_EXECUTION"
-    assert {point["source"] for point in history_data["timeline"]} == {
-        "ACTUAL_EXECUTION"
-    }
+    assert {point["source"] for point in history_data["timeline"]} == {"ACTUAL_EXECUTION"}
 
     assert current_actual_data["day_status"] == "TODAY"
     assert current_actual_data["selection_source"] == "ACTUAL_EXECUTION"
@@ -253,7 +249,7 @@ def test_energy_day_view_reports_unavailable_when_future_inputs_are_missing(
     assert data["availability"]["available"] is False
     assert "缺少" in data["availability"]["reason"]
     assert data["snapshot"] is None
-    assert len(data["timeline"]) == 96
+    assert data["timeline"] == []
 
 
 def test_energy_day_view_selected_slot_as_of_is_interval_end(
@@ -294,9 +290,7 @@ def test_benefit_trend_uses_persisted_milp_results(client: TestClient) -> None:
             "plan_id": created["plan_id"],
             "objective_profile": "STAGE_1_ARBITRAGE",
             "gross_benefit_yuan": pytest.approx(created["summary"]["gross_benefit_yuan"]),
-            "degradation_cost_yuan": pytest.approx(
-                created["summary"]["degradation_cost_yuan"]
-            ),
+            "degradation_cost_yuan": pytest.approx(created["summary"]["degradation_cost_yuan"]),
             "net_benefit_yuan": pytest.approx(created["summary"]["net_benefit_yuan"]),
         }
     ]
@@ -327,9 +321,7 @@ def test_strategy_recommendation_is_deterministic_and_read_only(client: TestClie
         if item["objective_profile"] != "ECONOMIC_OPTIMAL"
     )
 
-    plans = client.get(
-        "/api/v1/dispatch-plans", params={"park_id": "park_demo_001"}
-    ).json()["data"]
+    plans = client.get("/api/v1/dispatch-plans", params={"park_id": "park_demo_001"}).json()["data"]
     assert plans["total"] == 1
     assert plans["items"][0]["plan_id"] == created["plan_id"]
 
@@ -395,9 +387,7 @@ def test_strategy_day_view_splits_history_today_and_future_curves(
     history = client.get(
         f"/api/v1/parks/park_demo_001/strategy-day-view?day={history_day.isoformat()}"
     )
-    current = client.get(
-        f"/api/v1/parks/park_demo_001/strategy-day-view?day={today.isoformat()}"
-    )
+    current = client.get(f"/api/v1/parks/park_demo_001/strategy-day-view?day={today.isoformat()}")
     future = client.get(
         f"/api/v1/parks/park_demo_001/strategy-day-view?day={future_day.isoformat()}"
     )
@@ -434,4 +424,3 @@ def test_strategy_day_view_splits_history_today_and_future_curves(
         assert len(payload["tariff"]["price"]) == 96
         assert len(payload["storage"]["power_plan"]) == 96
         assert len(payload["storage"]["soc_plan"]) == 96
-
