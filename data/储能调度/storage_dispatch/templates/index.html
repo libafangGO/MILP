@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>储能优化调度演示</title>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 16px; background: #f7f8fb; color: #222; }
+    h1 { margin: 0 0 8px 0; font-size: 22px; }
+    .subtitle { margin-bottom: 12px; color: #4a4a4a; }
+    .panel { background: #fff; border-radius: 8px; padding: 12px; margin-bottom: 12px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+    .row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .kpi { background: #fafbff; border: 1px solid #e4e8f5; border-radius: 6px; padding: 10px; }
+    .kpi-title { font-size: 12px; color: #666; }
+    .kpi-value { font-size: 18px; font-weight: 700; margin-top: 4px; }
+    .controls { display: flex; align-items: center; gap: 10px; }
+    .note { font-size: 12px; color: #666; margin-top: 8px; }
+    .strategy { margin-top: 8px; padding: 8px; background: #fff8e6; border: 1px solid #f4d88b; border-radius: 6px; }
+    .table-wrap { max-height: 360px; overflow: auto; border: 1px solid #e5e8ef; border-radius: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; background: #fff; }
+    th, td { border-bottom: 1px solid #eef1f7; padding: 6px 8px; text-align: right; white-space: nowrap; }
+    th { position: sticky; top: 0; background: #f7f9ff; z-index: 1; }
+    th:first-child, td:first-child { text-align: center; }
+    .table-actions { margin-bottom: 8px; }
+    button { padding: 6px 10px; border: 1px solid #ccd3e6; background: #fff; border-radius: 6px; cursor: pointer; }
+    button:hover { background: #f7f9ff; }
+    select { padding: 6px 10px; border: 1px solid #ccd3e6; border-radius: 6px; background: #fff; }
+    .editor-wrapper { position: relative; }
+    .editor-handles { position: absolute; inset: 0; pointer-events: none; }
+    .curve-handle { position: absolute; width: 10px; height: 10px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,0.2); transform: translate(-50%, -50%); pointer-events: auto; cursor: ns-resize; }
+    .status-inline { font-size: 12px; color: #666; }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <h1 id="title"></h1>
+    <div class="subtitle" id="summary"></div>
+    <div class="controls" style="margin-bottom: 12px;">
+      <label for="tariffSelect"><b>当前调度电价</b></label>
+      <select id="tariffSelect"></select>
+    </div>
+    <div class="row">
+      <div class="kpi"><div class="kpi-title">严格按日前执行成本</div><div class="kpi-value" id="kpi-baseline"></div></div>
+      <div class="kpi"><div class="kpi-title">滚动修正执行成本</div><div class="kpi-value" id="kpi-rolling"></div></div>
+      <div class="kpi"><div class="kpi-title">滚动相对日前执行差值</div><div class="kpi-value" id="kpi-saving"></div></div>
+    </div>
+  </div>
+
+  <div class="panel"><div id="tariffCompareChart" style="height: 320px;"></div></div>
+
+  <div class="panel">
+    <div class="controls" style="margin-bottom: 10px; flex-wrap: wrap;">
+      <label for="editorSeriesSelect"><b>拖拽编辑曲线</b></label>
+      <select id="editorSeriesSelect">
+        <option value="load_da">日前负荷预测</option>
+        <option value="pv_da">日前光伏预测</option>
+        <option value="load_actual">实际负荷</option>
+        <option value="pv_actual">实际光伏</option>
+      </select>
+      <label for="editRadius">拖拽影响半径</label>
+      <input id="editRadius" type="range" min="0" max="4" value="1">
+      <span id="editRadiusLabel">1</span>
+      <button id="resolveBtn" type="button">根据当前曲线重新求解</button>
+      <button id="resetScenarioBtn" type="button">重置为默认场景</button>
+      <span id="resolveStatus" class="status-inline"></span>
+    </div>
+    <div class="note">操作说明：选择要编辑的曲线后，直接拖拽图上的圆点即可改变96点曲线；点击“重新求解”后，储能日前与滚动调度会根据你修改后的负荷/光伏曲线重新计算。</div>
+    <div class="editor-wrapper">
+      <div id="editorChart" style="height: 380px;"></div>
+      <div id="editorHandles" class="editor-handles"></div>
+    </div>
+  </div>
+
+  <div class="panel"><div id="dayAheadForecastChart" style="height: 360px;"></div></div>
+  <div class="panel"><div id="dayAheadPlanChart" style="height: 380px;"></div></div>
+  <div class="panel">
+    <div class="table-actions">
+      <button id="exportCsvBtn" type="button">导出日前计划96点CSV</button>
+    </div>
+    <div class="table-wrap">
+      <table id="dayAheadTable">
+        <thead>
+          <tr>
+            <th>序号</th>
+            <th>时刻</th>
+            <th>当前调度电价(元/kWh)</th>
+            <th>杭州电价(元/kWh)</th>
+            <th>上海电价(元/kWh)</th>
+            <th>日前负荷预测(kW)</th>
+            <th>日前光伏预测(kW)</th>
+            <th>日前储能计划功率(kW)</th>
+            <th>日前SOC参考(%)</th>
+            <th>SOC走廊下界(%)</th>
+            <th>SOC走廊上界(%)</th>
+          </tr>
+        </thead>
+        <tbody id="dayAheadTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="controls">
+      <label for="tSlider"><b>日内滚动时刻（15分钟）</b></label>
+      <input id="tSlider" type="range" min="0" max="95" value="44" style="width: 380px;">
+      <span id="tLabel"></span>
+    </div>
+    <div class="strategy" id="strategyText"></div>
+    <div class="note">说明：滚动优化采用“余下全日（24小时视野）”时域；已发生数据以真实执行结果沉淀，未来时段使用最新预测并叠加日前策略约束。</div>
+  </div>
+
+  <div class="panel"><div id="forecastFusionChart" style="height: 420px;"></div></div>
+  <div class="panel"><div id="pvChart" style="height: 360px;"></div></div>
+  <div class="panel"><div id="dispatchChart" style="height: 360px;"></div></div>
+  <div class="panel"><div id="socChart" style="height: 360px;"></div></div>
+
+<script>
+let data = {{ data_json|safe }};
+const originalData = JSON.parse(JSON.stringify(data));
+const editorMeta = {
+  load_da: { label: "日前负荷预测", color: "#d62728", min: 50 },
+  pv_da: { label: "日前光伏预测", color: "#1f77b4", min: 0 },
+  load_actual: { label: "实际负荷", color: "#9467bd", min: 50 },
+  pv_actual: { label: "实际光伏", color: "#2ca02c", min: 0 }
+};
+const editState = { activeKey: "load_da", drag: null };
+
+function cloneJson(v) { return JSON.parse(JSON.stringify(v)); }
+
+function getEditorSeries(key) { return data[key]; }
+
+const tariffSelect = document.getElementById("tariffSelect");
+const slider = document.getElementById("tSlider");
+const editorSeriesSelect = document.getElementById("editorSeriesSelect");
+const editRadiusInput = document.getElementById("editRadius");
+const editRadiusLabel = document.getElementById("editRadiusLabel");
+const resolveStatus = document.getElementById("resolveStatus");
+
+function fmt(v, d=1) { return Number(v).toFixed(d); }
+
+function renderHeader() {
+  document.getElementById("title").innerText = data.meta.title;
+  document.getElementById("summary").innerText =
+    `当前调度电价: ${data.meta.selected_tariff_label}；电池: ${data.meta.battery.capacity_kwh}kWh / ${data.meta.battery.pmax_kw}kW, `
+    + `SOC范围: ${(data.meta.battery.soc_min*100).toFixed(0)}%-${(data.meta.battery.soc_max*100).toFixed(0)}%`;
+  document.getElementById("kpi-baseline").innerText = `${data.meta.cost_summary.baseline_cost_yuan.toFixed(2)} 元`;
+  document.getElementById("kpi-rolling").innerText = `${data.meta.cost_summary.rolling_cost_yuan.toFixed(2)} 元`;
+  const diff = data.meta.cost_summary.savings_yuan;
+  document.getElementById("kpi-saving").innerText = `${diff>=0?'+':''}${diff.toFixed(2)} 元`;
+  tariffSelect.innerHTML = "";
+  data.meta.tariff_options.forEach(opt => {
+    const option = document.createElement("option");
+    option.value = opt.key;
+    option.textContent = opt.label;
+    option.selected = opt.key === data.meta.selected_tariff;
+    tariffSelect.appendChild(option);
+  });
+}
+
+function renderTariffCompareChart() {
+  const traces = Object.keys(data.tariffs).map((key, idx) => ({
+    x: data.timeline,
+    y: data.tariffs[key].price,
+    name: data.tariffs[key].label,
+    mode: "lines",
+    line: { width: key === data.meta.selected_tariff ? 3 : 2, dash: idx === 0 ? "solid" : "dot" }
+  }));
+  Plotly.newPlot("tariffCompareChart", traces, {
+    title: "两地两部制分时电价对比（24小时/96点）",
+    margin: {l: 45, r: 15, t: 42, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "元/kWh"}
+  }, {displayModeBar:false});
+}
+
+function renderEditorChart() {
+  const activeKey = editState.activeKey;
+  const traces = Object.keys(editorMeta).map(key => ({
+    x: data.timeline,
+    y: getEditorSeries(key),
+    name: editorMeta[key].label,
+    mode: "lines+markers",
+    line: { color: editorMeta[key].color, width: key === activeKey ? 3 : 1.5 },
+    marker: { size: key === activeKey ? 6 : 4, opacity: key === activeKey ? 1 : 0.55 }
+  }));
+  const maxY = Math.max(
+    ...data.load_da, ...data.load_actual, ...data.pv_da, ...data.pv_actual, 100
+  ) * 1.15;
+  return Plotly.react("editorChart", traces, {
+    title: `可拖拽编辑测试环境曲线（当前编辑：${editorMeta[activeKey].label}）`,
+    margin: {l: 45, r: 15, t: 42, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "kW", range: [0, maxY]},
+    showlegend: true
+  }, {displayModeBar:false}).then(renderEditorHandles);
+}
+
+function renderEditorHandles() {
+  const chart = document.getElementById("editorChart");
+  const handlesLayer = document.getElementById("editorHandles");
+  handlesLayer.innerHTML = "";
+  const xaxis = chart._fullLayout?.xaxis;
+  const yaxis = chart._fullLayout?.yaxis;
+  if (!xaxis || !yaxis) return;
+
+  const series = getEditorSeries(editState.activeKey);
+  series.forEach((value, idx) => {
+    const handle = document.createElement("div");
+    handle.className = "curve-handle";
+    handle.style.background = editorMeta[editState.activeKey].color;
+    handle.style.left = `${xaxis.l2p(idx) + xaxis._offset}px`;
+    handle.style.top = `${yaxis.l2p(value) + yaxis._offset}px`;
+    handle.title = `${editorMeta[editState.activeKey].label} ${data.timeline[idx]} = ${fmt(value, 1)} kW`;
+    handle.addEventListener("mousedown", (event) => startDrag(event, idx));
+    handlesLayer.appendChild(handle);
+  });
+}
+
+function startDrag(event, pointIndex) {
+  event.preventDefault();
+  editState.drag = {
+    key: editState.activeKey,
+    pointIndex,
+    baseSeries: [...getEditorSeries(editState.activeKey)]
+  };
+}
+
+function stopDrag() {
+  editState.drag = null;
+}
+
+function onDrag(event) {
+  if (!editState.drag) return;
+  const chart = document.getElementById("editorChart");
+  const yaxis = chart._fullLayout?.yaxis;
+  if (!yaxis) return;
+  const rect = chart.getBoundingClientRect();
+  const plotY = event.clientY - rect.top - yaxis._offset;
+  const key = editState.drag.key;
+  const meta = editorMeta[key];
+  const radius = Number(editRadiusInput.value);
+  const nextSeries = [...editState.drag.baseSeries];
+  const center = editState.drag.pointIndex;
+  const targetValue = Math.max(meta.min, yaxis.p2l(plotY));
+  const delta = targetValue - editState.drag.baseSeries[center];
+
+  for (let i = 0; i < nextSeries.length; i++) {
+    const distance = Math.abs(i - center);
+    if (distance > radius) continue;
+    const weight = radius === 0 ? 1 : 1 - distance / (radius + 1);
+    nextSeries[i] = Math.max(meta.min, editState.drag.baseSeries[i] + delta * weight);
+  }
+  data[key] = nextSeries;
+  renderEditorChart();
+}
+
+async function recomputeCase() {
+  resolveStatus.textContent = "重新求解中...";
+  const payload = {
+    seed: data.meta.seed,
+    tariff: data.meta.selected_tariff,
+    load_da: data.load_da,
+    pv_da: data.pv_da,
+    load_actual: data.load_actual,
+    pv_actual: data.pv_actual
+  };
+  const response = await fetch("/api/recompute", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    resolveStatus.textContent = result.error || "重新求解失败";
+    return;
+  }
+  data = result;
+  resolveStatus.textContent = "已根据拖拽后的曲线重新求解。";
+  renderAll();
+}
+
+function resetScenario() {
+  data = cloneJson(originalData);
+  resolveStatus.textContent = "已恢复默认场景。";
+  renderAll();
+}
+
+function renderDayAheadTable() {
+  const body = document.getElementById("dayAheadTableBody");
+  const cap = data.meta.battery.capacity_kwh;
+  let html = "";
+  for (let i = 0; i < 96; i++) {
+    html += "<tr>"
+      + `<td>${i+1}</td>`
+      + `<td>${data.timeline[i]}</td>`
+      + `<td>${fmt(data.price[i], 3)}</td>`
+      + `<td>${fmt(data.tariffs.hangzhou.price[i], 3)}</td>`
+      + `<td>${fmt(data.tariffs.shanghai.price[i], 3)}</td>`
+      + `<td>${fmt(data.load_da[i], 1)}</td>`
+      + `<td>${fmt(data.pv_da[i], 1)}</td>`
+      + `<td>${fmt(data.day_ahead_power[i], 1)}</td>`
+      + `<td>${fmt(data.day_ahead_soc[i+1] / cap * 100, 1)}</td>`
+      + `<td>${fmt(data.corridor_low[i+1] / cap * 100, 1)}</td>`
+      + `<td>${fmt(data.corridor_high[i+1] / cap * 100, 1)}</td>`
+      + "</tr>";
+  }
+  body.innerHTML = html;
+}
+
+function exportDayAheadCsv() {
+  const header = [
+    "index","time","selected_price_yuan_per_kwh","hangzhou_price_yuan_per_kwh","shanghai_price_yuan_per_kwh","load_da_kw","pv_da_kw",
+    "day_ahead_power_kw","day_ahead_soc_pct","corridor_low_pct","corridor_high_pct"
+  ];
+  const cap = data.meta.battery.capacity_kwh;
+  const lines = [header.join(",")];
+  for (let i = 0; i < 96; i++) {
+    lines.push([
+      i + 1,
+      data.timeline[i],
+      Number(data.price[i]).toFixed(3),
+      Number(data.tariffs.hangzhou.price[i]).toFixed(3),
+      Number(data.tariffs.shanghai.price[i]).toFixed(3),
+      Number(data.load_da[i]).toFixed(3),
+      Number(data.pv_da[i]).toFixed(3),
+      Number(data.day_ahead_power[i]).toFixed(3),
+      Number(data.day_ahead_soc[i+1] / cap * 100).toFixed(3),
+      Number(data.corridor_low[i+1] / cap * 100).toFixed(3),
+      Number(data.corridor_high[i+1] / cap * 100).toFixed(3)
+    ].join(","));
+  }
+  const csv = "\ufeff" + lines.join("\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "day_ahead_plan_96_points.csv";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function renderDayAheadOverview(t) {
+  const markerX = data.timeline[t];
+  const cap = data.meta.battery.capacity_kwh;
+  const dayAheadSocPct = data.day_ahead_soc.slice(1).map(v => v / cap * 100);
+  const corridorLowPct = data.corridor_low.slice(1).map(v => v / cap * 100);
+  const corridorHighPct = data.corridor_high.slice(1).map(v => v / cap * 100);
+  const forecastTraces = [
+    { x: data.timeline, y: data.load_da, name: "日前负荷预测", mode: "lines", line: {color:"#d62728"} },
+    { x: data.timeline, y: data.pv_da, name: "日前光伏预测", mode: "lines", line: {color:"#1f77b4"} }
+  ];
+  Plotly.newPlot("dayAheadForecastChart", forecastTraces, {
+    title: "日前计划总览（24小时/96点）- 负荷与光伏预测",
+    margin: {l: 45, r: 15, t: 42, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "kW"},
+    shapes: [{
+      type: "line", x0: markerX, x1: markerX, y0: 0, y1: 1, yref: "paper",
+      line: {color: "#444", width: 1.5, dash: "dot"}
+    }]
+  }, {displayModeBar:false});
+
+  const planTraces = [
+    { x: data.timeline, y: data.day_ahead_power, name: "日前储能优化功率计划", mode: "lines", line: {color:"#ff7f0e"} },
+    { x: data.timeline, y: dayAheadSocPct, name: "日前SOC参考(%)", mode: "lines", yaxis: "y2", line: {color:"#2ca02c"} },
+    { x: data.timeline, y: corridorLowPct, name: "SOC走廊下界(%)", mode: "lines", yaxis: "y2", line: {color:"#bbbbbb", dash:"dash"} },
+    { x: data.timeline, y: corridorHighPct, name: "SOC走廊上界(%)", mode: "lines", yaxis: "y2", line: {color:"#bbbbbb", dash:"dash"} }
+  ];
+  Plotly.newPlot("dayAheadPlanChart", planTraces, {
+    title: "日前计划总览（24小时/96点）- 储能优化调度计划",
+    margin: {l: 45, r: 50, t: 42, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "kW（正=放电, 负=充电）"},
+    yaxis2: {title: "SOC(%)", range: [0, 100], overlaying: "y", side: "right"},
+    shapes: [{
+      type: "line", x0: markerX, x1: markerX, y0: 0, y1: 1, yref: "paper",
+      line: {color: "#444", width: 1.5, dash: "dot"}
+    }]
+  }, {displayModeBar:false});
+}
+
+function renderAt(t) {
+  const sliderLabel = `${data.timeline[t]} (第${t+1}/96点)`;
+  document.getElementById("tLabel").innerText = sliderLabel;
+  const lv = data.deviation_level[t];
+  const dev = data.deviation_ratio[t] * 100;
+  const daP = data.day_ahead_power[t];
+  const rdP = data.rolling_power[t];
+  const pvAct = data.pv_actual[t];
+  const pvDa = data.pv_da[t];
+  const pvSt = data.short_pv_now[t];
+  const ldAct = data.load_actual[t];
+  const ldDa = data.load_da[t];
+  const ldSt = data.short_load_now[t];
+
+  document.getElementById("strategyText").innerHTML =
+    `<b>偏差等级:</b> L${lv}（当前光伏偏差 ${fmt(dev,1)}%）<br/>`
+    + `<b>当前对比:</b> 光伏 日前/短期/实际 = ${fmt(pvDa,1)} / ${fmt(pvSt,1)} / ${fmt(pvAct,1)} kW，`
+    + `负荷 日前/短期/实际 = ${fmt(ldDa,1)} / ${fmt(ldSt,1)} / ${fmt(ldAct,1)} kW<br/>`
+    + `<b>功率策略:</b> 日前计划 ${fmt(daP,1)} kW，下发执行 ${fmt(rdP,1)} kW<br/>`
+    + `<b>修正动作:</b> ${data.strategy_text[t]}`;
+
+  renderDayAheadOverview(t);
+
+  const w = data.short_windows[t];
+  const actualPvPast = data.pv_actual.map((v, i) => i <= t ? v : null);
+  const shortPvPast = data.short_pv_now.map((v, i) => i <= t ? v : null);
+  const shortPvFuture4h = new Array(96).fill(null);
+  const future4hPoints = Math.min(w.pv_short.length, 16);
+  for (let i = 0; i < future4hPoints; i++) {
+    const idx = t + i;
+    if (idx < 96) shortPvFuture4h[idx] = w.pv_short[i];
+  }
+  const rollingPowerPast = data.rolling_power.map((v, i) => i <= t ? v : null);
+  const rollingSocPast = data.rolling_soc.slice(1).map((v, i) => i <= t ? v : null);
+  const cap = data.meta.battery.capacity_kwh;
+  const dayAheadSocPct = data.day_ahead_soc.slice(1).map(v => v / cap * 100);
+  const baselineSocPct = data.baseline_soc.slice(1).map(v => v / cap * 100);
+  const rollingSocPctPast = rollingSocPast.map(v => v === null ? null : v / cap * 100);
+  const corridorLowPct = data.corridor_low.slice(1).map(v => v / cap * 100);
+  const corridorHighPct = data.corridor_high.slice(1).map(v => v / cap * 100);
+
+  const fusionTraces = [
+    { x: w.x, y: w.pv_da_window, name: "光伏日前预测", mode: "lines", line: {color:"#1f77b4", dash:"dot"} },
+    { x: w.x, y: w.pv_short_raw, name: "光伏短期预测", mode: "lines", line: {color:"#17becf", dash:"dash"} },
+    { x: w.x, y: w.pv_short, name: "光伏融合后曲线", mode: "lines+markers", line: {color:"#2ca02c", width:3} },
+    { x: w.x, y: w.load_da_window, name: "负荷日前预测", mode: "lines", line: {color:"#d62728", dash:"dot"} },
+    { x: w.x, y: w.load_short_raw, name: "负荷短期预测", mode: "lines", line: {color:"#ff9896", dash:"dash"} },
+    { x: w.x, y: w.load_short, name: "负荷融合后曲线", mode: "lines+markers", line: {color:"#9467bd", width:3} },
+    { x: w.x, y: w.pv_short_weight, name: "光伏短期权重", mode: "lines", yaxis: "y2", line: {color:"#2ca02c", width:2} },
+    { x: w.x, y: w.load_short_weight, name: "负荷短期权重", mode: "lines", yaxis: "y2", line: {color:"#9467bd", width:2, dash:"dash"} }
+  ];
+  Plotly.newPlot("forecastFusionChart", fusionTraces, {
+    title: `滚动预测融合（全天96点视角，当前优化区间 ${data.timeline[w.start_index]}-${data.timeline[w.end_index]}）`,
+    margin: {l: 45, r: 52, t: 42, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "kW"},
+    yaxis2: {title: "短期预测权重", range: [0, 1], overlaying: "y", side: "right"},
+    shapes: [{
+      type: "line", x0: data.timeline[t], x1: data.timeline[t], y0: 0, y1: 1, yref: "paper",
+      line: {color: "#444", width: 1.5, dash: "dot"}
+    }]
+  }, {displayModeBar:false});
+
+  const pvTraces = [
+    { x: data.timeline, y: data.pv_da, name: "日前光伏预测(96点)", mode: "lines", line: {color:"#1f77b4", dash:"dot"} },
+    { x: data.timeline, y: shortPvPast, name: "短期光伏预测(已发生)", mode: "lines+markers", line: {color:"#2ca02c"} },
+    { x: data.timeline, y: shortPvFuture4h, name: "短期光伏预测(未来4小时)", mode: "lines+markers", line: {color:"#ff7f0e"} },
+    { x: data.timeline, y: actualPvPast, name: "光伏实际(已发生)", mode: "lines+markers", line: {color:"#d62728"} }
+  ];
+  Plotly.newPlot("pvChart", pvTraces, {
+    title: `全天96点光伏对比（当前时刻 ${data.timeline[t]}）`,
+    margin: {l: 45, r: 15, t: 40, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "kW"},
+    shapes: [{
+      type: "line", x0: data.timeline[t], x1: data.timeline[t], y0: 0, y1: 1, yref: "paper",
+      line: {color: "#444", width: 1.5, dash: "dot"}
+    }]
+  }, {displayModeBar:false});
+
+  const dispatchTraces = [
+    { x: data.timeline, y: data.day_ahead_power, name: "日前计划功率(96点)", mode: "lines", line: {color:"#7f7f7f", dash:"dash"} },
+    { x: data.timeline, y: rollingPowerPast, name: "滚动下发功率(已发生)", mode: "lines+markers", line: {color:"#ff7f0e"} }
+  ];
+  Plotly.newPlot("dispatchChart", dispatchTraces, {
+    title: "全天96点功率计划与滚动下发对比",
+    margin: {l: 45, r: 15, t: 40, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "kW（正=放电, 负=充电）"},
+    shapes: [{
+      type: "line", x0: data.timeline[t], x1: data.timeline[t], y0: 0, y1: 1, yref: "paper",
+      line: {color: "#444", width: 1.5, dash: "dot"}
+    }]
+  }, {displayModeBar:false});
+
+  const socTraces = [
+    { x: data.timeline, y: dayAheadSocPct, name: "日前SOC参考(96点)", mode: "lines", line: {color:"#1f77b4", dash:"dot"} },
+    { x: data.timeline, y: baselineSocPct, name: "严格日前执行SOC(全日)", mode: "lines", line: {color:"#9467bd"} },
+    { x: data.timeline, y: rollingSocPctPast, name: "滚动修正SOC(已发生)", mode: "lines+markers", line: {color:"#2ca02c"} },
+    { x: data.timeline, y: corridorLowPct, name: "SOC走廊下界", mode: "lines", line: {color:"#bbbbbb", dash:"dash"} },
+    { x: data.timeline, y: corridorHighPct, name: "SOC走廊上界", mode: "lines", line: {color:"#bbbbbb", dash:"dash"} }
+  ];
+  Plotly.newPlot("socChart", socTraces, {
+    title: "全天96点SOC轨迹（0-100%，含已发生滚动修正）",
+    margin: {l: 45, r: 15, t: 40, b: 40},
+    xaxis: {title: "时刻"},
+    yaxis: {title: "SOC(%)", range: [0, 100]},
+    shapes: [{
+      type: "line", x0: data.timeline[t], x1: data.timeline[t], y0: 0, y1: 1, yref: "paper",
+      line: {color: "#444", width: 1.5, dash: "dot"}
+    }]
+  }, {displayModeBar:false});
+}
+
+document.getElementById("exportCsvBtn").addEventListener("click", exportDayAheadCsv);
+tariffSelect.addEventListener("change", (event) => {
+  const url = new URL(window.location.href);
+  url.searchParams.set("tariff", event.target.value);
+  window.location.href = url.toString();
+});
+editorSeriesSelect.addEventListener("change", (event) => {
+  editState.activeKey = event.target.value;
+  renderEditorChart();
+});
+editRadiusInput.addEventListener("input", () => {
+  editRadiusLabel.innerText = editRadiusInput.value;
+});
+document.getElementById("resolveBtn").addEventListener("click", recomputeCase);
+document.getElementById("resetScenarioBtn").addEventListener("click", resetScenario);
+slider.addEventListener("input", () => renderAt(Number(slider.value)));
+document.addEventListener("mousemove", onDrag);
+document.addEventListener("mouseup", stopDrag);
+
+function renderAll() {
+  renderHeader();
+  renderTariffCompareChart();
+  renderDayAheadTable();
+  renderEditorChart();
+  renderAt(Number(slider.value));
+}
+
+renderAll();
+</script>
+</body>
+</html>
