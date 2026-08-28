@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     clock_mode: ClockMode = ClockMode.REAL
     clock_start: str = "2026-01-01T00:00:00+01:00"
     clock_speed: float = 1.0
+    intraday_rolling_enabled: bool = False
+    intraday_scheduler_poll_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
 
     default_park_id: str = "park_demo_001"
 

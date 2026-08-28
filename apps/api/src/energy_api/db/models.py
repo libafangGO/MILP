@@ -48,6 +48,23 @@ class GridConnectionRow(Base):
     export_limit_kw: Mapped[float] = mapped_column(Float)
 
 
+class DeviceParameterVersionRow(Base):
+    __tablename__ = "device_parameter_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "park_id", "version", name="uq_device_parameter_versions_park_version"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    park_id: Mapped[str] = mapped_column(ForeignKey("parks.id", ondelete="CASCADE"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    storage_spec: Mapped[dict[str, object]] = mapped_column(JSON)
+    grid_connection: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
 class AssetRow(Base):
     __tablename__ = "assets"
 
@@ -157,7 +174,14 @@ class ForecastRunRow(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     park_id: Mapped[str] = mapped_column(ForeignKey("parks.id", ondelete="CASCADE"), index=True)
     target: Mapped[str] = mapped_column(String(16), index=True)
+    purpose: Mapped[str] = mapped_column(String(16), nullable=False, default="DAY_AHEAD")
     issue_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    data_cutoff_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    base_plan_id: Mapped[str | None] = mapped_column(
+        ForeignKey("dispatch_plans.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     horizon_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     horizon_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     interval_minutes: Mapped[int] = mapped_column(Integer, default=15)
@@ -227,6 +251,40 @@ class OptimizationRunRow(Base):
     )
 
 
+class IntradayOptimizationRunRow(Base):
+    __tablename__ = "intraday_optimization_runs"
+    __table_args__ = (
+        UniqueConstraint("park_id", "issue_time", name="uq_intraday_run_park_issue_time"),
+        Index("ix_intraday_run_park_issue_time", "park_id", "issue_time"),
+        Index("ix_intraday_run_base_plan", "base_plan_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    park_id: Mapped[str] = mapped_column(ForeignKey("parks.id", ondelete="CASCADE"), index=True)
+    plan_date: Mapped[date] = mapped_column(Date, index=True)
+    base_plan_id: Mapped[str | None] = mapped_column(
+        ForeignKey("dispatch_plans.id", ondelete="SET NULL"), nullable=True
+    )
+    snapshot_id: Mapped[str | None] = mapped_column(
+        ForeignKey("snapshots.id", ondelete="SET NULL"), nullable=True
+    )
+    issue_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    data_cutoff_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    solver: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    solver_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    gap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    solve_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    fallback_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    points: Mapped[list[IntradayDispatchProposalPointRow]] = relationship(
+        back_populates="run",
+        cascade="all, delete-orphan",
+        order_by="IntradayDispatchProposalPointRow.ts",
+    )
+
+
 class DispatchPlanRow(Base):
     __tablename__ = "dispatch_plans"
     __table_args__ = (
@@ -242,6 +300,7 @@ class DispatchPlanRow(Base):
     version: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(32), index=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_dr_reference: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
     run: Mapped[OptimizationRunRow] = relationship(back_populates="plans")
     points: Mapped[list[DispatchPointRow]] = relationship(
@@ -275,6 +334,31 @@ class DispatchPointRow(Base):
     plan: Mapped[DispatchPlanRow] = relationship(back_populates="points")
 
 
+class IntradayDispatchProposalPointRow(Base):
+    __tablename__ = "intraday_dispatch_proposal_points"
+    __table_args__ = (
+        PrimaryKeyConstraint("run_id", "ts", name="pk_intraday_dispatch_proposal_points"),
+        Index("ix_intraday_dispatch_proposal_points_ts", "ts"),
+    )
+
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("intraday_optimization_runs.id", ondelete="CASCADE")
+    )
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    asset_id: Mapped[str] = mapped_column(String(64))
+    charge_kw: Mapped[float] = mapped_column(Float)
+    discharge_kw: Mapped[float] = mapped_column(Float)
+    planned_soc_percent: Mapped[float] = mapped_column(Float)
+    grid_import_kw: Mapped[float] = mapped_column(Float)
+    grid_export_kw: Mapped[float] = mapped_column(Float)
+    pv_curtail_kw: Mapped[float] = mapped_column(Float, default=0.0)
+    dr_kw: Mapped[float] = mapped_column(Float, default=0.0)
+    day_ahead_deviation_kw: Mapped[float] = mapped_column(Float, default=0.0)
+    reason_codes: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+
+    run: Mapped[IntradayOptimizationRunRow] = relationship(back_populates="points")
+
+
 class BenefitResultRow(Base):
     __tablename__ = "benefit_results"
 
@@ -290,6 +374,11 @@ class BenefitResultRow(Base):
     export_revenue_yuan: Mapped[float] = mapped_column(Float)
     dr_execution_cost_yuan: Mapped[float] = mapped_column(Float, default=0.0)
     degradation_cost_yuan: Mapped[float] = mapped_column(Float)
+    charge_start_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    discharge_start_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    charge_start_cost_yuan: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    discharge_start_cost_yuan: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    storage_start_cost_yuan: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     gross_benefit_yuan: Mapped[float] = mapped_column(Float)
     net_benefit_yuan: Mapped[float] = mapped_column(Float)
     throughput_kwh: Mapped[float] = mapped_column(Float)
@@ -297,6 +386,56 @@ class BenefitResultRow(Base):
     calculation_note: Mapped[str] = mapped_column(String(512))
 
     plan: Mapped[DispatchPlanRow] = relationship(back_populates="benefit")
+
+
+class DashboardBenefitSnapshotRow(Base):
+    __tablename__ = "dashboard_benefit_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "park_id", "period_start", name="uq_dashboard_benefit_snapshot_day"
+        ),
+        Index("ix_dashboard_benefit_snapshot_park_day", "park_id", "period_start"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    park_id: Mapped[str] = mapped_column(ForeignKey("parks.id", ondelete="CASCADE"), index=True)
+    period_start: Mapped[date] = mapped_column(Date)
+    plan_id: Mapped[str] = mapped_column(String(64))
+    plan_version: Mapped[int] = mapped_column(Integer)
+    objective_profile: Mapped[str] = mapped_column(String(32))
+    gross_benefit_yuan: Mapped[float] = mapped_column(Float)
+    degradation_cost_yuan: Mapped[float] = mapped_column(Float)
+    net_benefit_yuan: Mapped[float] = mapped_column(Float)
+    calculated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class EnergyStatisticsSnapshotRow(Base):
+    __tablename__ = "energy_statistics_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "park_id", "period", "period_start", name="uq_energy_statistics_snapshot_period"
+        ),
+        Index(
+            "ix_energy_statistics_snapshot_lookup",
+            "park_id",
+            "period",
+            "period_start",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    park_id: Mapped[str] = mapped_column(ForeignKey("parks.id", ondelete="CASCADE"), index=True)
+    period: Mapped[str] = mapped_column(String(16))
+    period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    source: Mapped[str] = mapped_column(String(32), default="TELEMETRY_AGGREGATION")
+    load_kwh: Mapped[float] = mapped_column(Float)
+    pv_generation_kwh: Mapped[float] = mapped_column(Float)
+    grid_import_kwh: Mapped[float] = mapped_column(Float)
+    grid_export_kwh: Mapped[float] = mapped_column(Float)
+    storage_charge_kwh: Mapped[float] = mapped_column(Float)
+    storage_discharge_kwh: Mapped[float] = mapped_column(Float)
 
 
 class ExecutionPointRow(Base):
@@ -313,6 +452,68 @@ class ExecutionPointRow(Base):
     actual_kw: Mapped[float] = mapped_column(Float)
     planned_soc_percent: Mapped[float] = mapped_column(Float)
     actual_soc_percent: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(16))
+    reason_codes: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    commitment_deviation_kw: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    terminal_soc_deviation_percent: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0
+    )
+    evidence_source: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="LEGACY_UNKNOWN", server_default="LEGACY_UNKNOWN"
+    )
+    evidence_payload: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
+    execution_mode: Mapped[str | None] = mapped_column(String(24), nullable=True)
+
+
+class IntradayExecutionDecisionRow(Base):
+    """区间开始时的控制请求；预测输入不属于实测执行证据。"""
+
+    __tablename__ = "intraday_execution_decisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("base_plan_id", "ts", name="pk_intraday_execution_decisions"),
+        Index("ix_intraday_execution_decisions_run", "intraday_run_id"),
+    )
+
+    base_plan_id: Mapped[str] = mapped_column(
+        ForeignKey("dispatch_plans.id", ondelete="CASCADE")
+    )
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    intraday_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("intraday_optimization_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    request_source: Mapped[str] = mapped_column(String(24))
+    day_ahead_storage_kw: Mapped[float] = mapped_column(Float)
+    requested_storage_kw: Mapped[float] = mapped_column(Float)
+    controller_command_kw: Mapped[float] = mapped_column(Float)
+    request_execution_deviation_kw: Mapped[float] = mapped_column(Float)
+    forecast_load_kw: Mapped[float] = mapped_column(Float)
+    forecast_pv_kw: Mapped[float] = mapped_column(Float)
+    start_soc_percent: Mapped[float] = mapped_column(Float)
+    fallback_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class IntradayReplayExecutionRow(Base):
+    """历史闭环回放的已完成区间，不覆盖既有执行证据。"""
+
+    __tablename__ = "intraday_replay_executions"
+    __table_args__ = (
+        Index("ix_intraday_replay_execution_plan_ts", "base_plan_id", "ts"),
+    )
+
+    intraday_run_id: Mapped[str] = mapped_column(
+        ForeignKey("intraday_optimization_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    base_plan_id: Mapped[str] = mapped_column(
+        ForeignKey("dispatch_plans.id", ondelete="CASCADE"), index=True
+    )
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    command_kw: Mapped[float] = mapped_column(Float)
+    start_soc_percent: Mapped[float] = mapped_column(Float)
+    end_soc_percent: Mapped[float] = mapped_column(Float)
+    actual_load_kw: Mapped[float] = mapped_column(Float)
+    actual_pv_kw: Mapped[float] = mapped_column(Float)
+    grid_import_kw: Mapped[float] = mapped_column(Float)
+    grid_export_kw: Mapped[float] = mapped_column(Float)
     status: Mapped[str] = mapped_column(String(16))
 
 

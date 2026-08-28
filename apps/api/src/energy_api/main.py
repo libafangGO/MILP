@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,6 +17,7 @@ from energy_api.modules.assets.router import router as assets_router
 from energy_api.modules.dashboard.router import router as dashboard_router
 from energy_api.modules.forecast.router import router as forecast_router
 from energy_api.modules.health.router import router as health_router
+from energy_api.modules.intraday.router import router as intraday_router
 from energy_api.modules.optimization.router import router as optimization_router
 from energy_api.modules.park.router import router as park_router
 from energy_api.modules.review.router import router as review_router
@@ -25,6 +27,7 @@ from energy_api.modules.tariff.router import router as tariff_router
 from energy_api.modules.telemetry.router import router as telemetry_router
 from energy_api.modules.workflow.router import router as workflow_router
 from energy_api.response import fail
+from energy_api.services.intraday_scheduler import IntradayTickCoordinator
 from energy_core.errors import PlatformError
 from energy_core.logging import configure_logging, get_logger, trace_id_var
 from energy_core.settings import get_settings
@@ -44,9 +47,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         clock_mode=clock.state().mode.value,
         sim_time=clock.state().now.isoformat(),
     )
-    yield
-    dispose_engine()
-    logger.info("api.shutdown")
+    scheduler_task: asyncio.Task[None] | None = None
+    if settings.intraday_rolling_enabled:
+        scheduler = IntradayTickCoordinator(
+            clock=clock,
+            park_id=settings.default_park_id,
+        )
+        scheduler_task = asyncio.create_task(
+            scheduler.run_forever(poll_seconds=settings.intraday_scheduler_poll_seconds),
+            name="intraday-rolling-scheduler",
+        )
+        logger.info("intraday.scheduler_started")
+    try:
+        yield
+    finally:
+        if scheduler_task is not None:
+            scheduler_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await scheduler_task
+        dispose_engine()
+        logger.info("api.shutdown")
 
 
 def create_app() -> FastAPI:
@@ -102,6 +122,7 @@ def create_app() -> FastAPI:
         forecast_router,
         optimization_router,
         workflow_router,
+        intraday_router,
         tariff_router,
         telemetry_router,
     ):

@@ -82,6 +82,11 @@ def test_repository_persists_plan_points_and_benefit(seeded_session: Session) ->
     assert fetched.plan.status == PlanStatus.VALIDATED
     assert len(fetched.plan.points) == POINTS_PER_DAY
     assert fetched.benefit.net_benefit_yuan == pytest.approx(result.benefit.net_benefit_yuan)
+    assert fetched.benefit.charge_start_count == result.benefit.charge_start_count
+    assert fetched.benefit.discharge_start_count == result.benefit.discharge_start_count
+    assert fetched.benefit.storage_start_cost_yuan == pytest.approx(
+        result.benefit.storage_start_cost_yuan
+    )
     assert fetched.run.status == result.run.status
 
 

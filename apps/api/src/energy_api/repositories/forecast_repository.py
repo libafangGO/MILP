@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -12,6 +14,7 @@ from energy_domain import (
     Confidence,
     ForecastMetrics,
     ForecastPoint,
+    ForecastPurpose,
     ForecastRun,
     ForecastTarget,
     RunStatus,
@@ -30,6 +33,13 @@ def _to_run(row: ForecastRunRow) -> ForecastRun:
         model_name=row.model_name,
         model_version=row.model_version,
         baseline_model=row.baseline_model,
+        purpose=ForecastPurpose(row.purpose),
+        data_cutoff_time=(
+            from_storage(row.data_cutoff_time)
+            if row.data_cutoff_time is not None
+            else None
+        ),
+        base_plan_id=row.base_plan_id,
         status=RunStatus(row.status),
         metrics=ForecastMetrics.model_validate(row.metrics),
         metrics_baseline=ForecastMetrics.model_validate(row.metrics_baseline),
@@ -65,6 +75,13 @@ class ForecastRepository:
             model_name=run.model_name,
             model_version=run.model_version,
             baseline_model=run.baseline_model,
+            purpose=run.purpose.value,
+            data_cutoff_time=(
+                to_storage(run.data_cutoff_time)
+                if run.data_cutoff_time is not None
+                else None
+            ),
+            base_plan_id=run.base_plan_id,
             status=run.status.value,
             metrics=run.metrics.model_dump(mode="json"),
             metrics_baseline=run.metrics_baseline.model_dump(mode="json"),
@@ -92,10 +109,37 @@ class ForecastRepository:
             raise NotFoundError(f"预测任务不存在：{run_id}", run_id=run_id)
         return _to_run(row), [_to_point(point) for point in row.points]
 
-    def list_runs(self, park_id: str) -> list[ForecastRun]:
-        rows = self._session.scalars(
-            select(ForecastRunRow)
-            .where(ForecastRunRow.park_id == park_id)
-            .order_by(ForecastRunRow.created_at.desc())
-        ).all()
+    def list_runs(
+        self,
+        park_id: str,
+        *,
+        purpose: ForecastPurpose | None = None,
+    ) -> list[ForecastRun]:
+        stmt = select(ForecastRunRow).where(ForecastRunRow.park_id == park_id)
+        if purpose is not None:
+            stmt = stmt.where(ForecastRunRow.purpose == purpose.value)
+        rows = self._session.scalars(stmt.order_by(ForecastRunRow.created_at.desc())).all()
         return [_to_run(row) for row in rows]
+
+    def latest_complete_run_covering(
+        self,
+        *,
+        park_id: str,
+        target: ForecastTarget,
+        horizon_start: datetime,
+        horizon_end: datetime,
+    ) -> tuple[ForecastRun, list[ForecastPoint]] | None:
+        row = self._session.scalars(
+            select(ForecastRunRow)
+            .where(
+                ForecastRunRow.park_id == park_id,
+                ForecastRunRow.target == target.value,
+                ForecastRunRow.status == RunStatus.SUCCEEDED.value,
+                ForecastRunRow.horizon_start <= to_storage(horizon_start),
+                ForecastRunRow.horizon_end >= to_storage(horizon_end),
+            )
+            .order_by(ForecastRunRow.created_at.desc())
+        ).first()
+        if row is None:
+            return None
+        return _to_run(row), [_to_point(point) for point in row.points]

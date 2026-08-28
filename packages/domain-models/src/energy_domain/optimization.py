@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from enum import StrEnum
 from typing import Self
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -18,13 +19,54 @@ from energy_domain.enums import (
 from energy_domain.park import GridConnection, StorageSpec
 
 
+class DrBaselineSource(StrEnum):
+    EXTERNAL = "EXTERNAL"
+    REFERENCE_PLAN = "REFERENCE_PLAN"
+
+
+class DemandResponseCommitment(BaseModel):
+    start_time: str
+    end_time: str
+    baseline_grid_import_kw: list[float]
+    required_reduction_kw: float = Field(gt=0)
+    baseline_source: DrBaselineSource
+    reference_plan_id: str | None = None
+
+    @field_validator("baseline_grid_import_kw")
+    @classmethod
+    def _baseline_grid(cls, value: list[float]) -> list[float]:
+        if len(value) != POINTS_PER_DAY:
+            raise ValueError(f"baseline_grid_import_kw 必须为 {POINTS_PER_DAY} 点")
+        if any(point < 0 for point in value):
+            raise ValueError("baseline_grid_import_kw 不得为负")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_baseline_source(self) -> Self:
+        if _time_of_day_minutes(self.end_time) <= _time_of_day_minutes(self.start_time):
+            raise ValueError("需求响应结束时间必须晚于开始时间")
+        if self.baseline_source is DrBaselineSource.EXTERNAL and self.reference_plan_id:
+            raise ValueError("EXTERNAL 基线不得携带 reference_plan_id")
+        if self.baseline_source is DrBaselineSource.REFERENCE_PLAN and not self.reference_plan_id:
+            raise ValueError("REFERENCE_PLAN 基线必须提供 reference_plan_id")
+        return self
+
+
+class ExecutionCommitments(BaseModel):
+    grid_import_cap_kw: float | None = Field(default=None, ge=0)
+    demand_response: DemandResponseCommitment | None = None
+    reserve_soc_percent: float | None = Field(default=None, ge=0, le=100)
+    terminal_soc_target_percent: float = Field(default=50.0, ge=0, le=100)
+    terminal_soc_tolerance_percent: float = Field(default=5.0, ge=0, le=10)
+
+
 class OptimizationParameters(BaseModel):
     objective_profile: ObjectiveProfile = ObjectiveProfile.STAGE_1_ARBITRAGE
     terminal_soc_policy: TerminalSocPolicy = TerminalSocPolicy.EQUAL_INITIAL
-    terminal_soc_tolerance_percent: float = Field(default=1.0, ge=0, le=10)
+    terminal_soc_tolerance_percent: float = Field(default=5.0, ge=0, le=10)
     solver_time_limit_seconds: float = Field(default=60.0, gt=0)
     mip_gap: float = Field(default=0.0, ge=0, le=1)
-    parameter_version: str = "opt-param-v1"
+    parameter_version: str = "opt-param-v3"
     grid_import_cap_kw: float | None = Field(default=None, ge=0)
     demand_price_yuan_per_kw_day: float | None = Field(default=None, ge=0)
     dr_start_time: str | None = None
@@ -32,6 +74,28 @@ class OptimizationParameters(BaseModel):
     dr_max_kw: float | None = Field(default=None, ge=0)
     dr_energy_kwh: float | None = Field(default=None, ge=0)
     dr_execution_cost_yuan_per_kwh: float | None = Field(default=None, ge=0)
+    storage_switch_cost_yuan_per_transition: float = Field(default=25.0, ge=0)
+    dispatch_reserve_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    min_charge_kw: float = Field(default=0.0, ge=0.0)
+    min_discharge_kw: float = Field(default=0.0, ge=0.0)
+    charge_start_cost_yuan_per_start: float | None = Field(default=None, ge=0.0)
+    discharge_start_cost_yuan_per_start: float | None = Field(default=None, ge=0.0)
+
+    @property
+    def effective_charge_start_cost_yuan_per_start(self) -> float:
+        return (
+            self.charge_start_cost_yuan_per_start
+            if self.charge_start_cost_yuan_per_start is not None
+            else self.storage_switch_cost_yuan_per_transition
+        )
+
+    @property
+    def effective_discharge_start_cost_yuan_per_start(self) -> float:
+        return (
+            self.discharge_start_cost_yuan_per_start
+            if self.discharge_start_cost_yuan_per_start is not None
+            else self.storage_switch_cost_yuan_per_transition
+        )
 
 
 class SnapshotContent(BaseModel):
@@ -53,6 +117,7 @@ class SnapshotContent(BaseModel):
     available_charge_kw: list[float]
     available_discharge_kw: list[float]
     parameters: OptimizationParameters = Field(default_factory=OptimizationParameters)
+    execution_commitments: ExecutionCommitments = Field(default_factory=ExecutionCommitments)
 
     @field_validator("timestamps")
     @classmethod
@@ -76,7 +141,27 @@ class SnapshotContent(BaseModel):
             raise ValueError("光伏预测不得为负")
         if any(value < 0 for value in self.forecast_load_kw):
             raise ValueError("负荷预测不得为负")
+        da_charge_max = self.storage_spec.max_charge_kw * (
+            1.0 - self.parameters.dispatch_reserve_ratio
+        )
+        da_discharge_max = self.storage_spec.max_discharge_kw * (
+            1.0 - self.parameters.dispatch_reserve_ratio
+        )
+        if self.parameters.min_charge_kw > da_charge_max:
+            raise ValueError("min_charge_kw 不得超过 PCS 日前充电上限")
+        if self.parameters.min_discharge_kw > da_discharge_max:
+            raise ValueError("min_discharge_kw 不得超过 PCS 日前放电上限")
         return self
+
+
+def _time_of_day_minutes(value: str) -> int:
+    if len(value) != 5 or value[2] != ":" or not value[:2].isdigit() or not value[3:].isdigit():
+        raise ValueError("需求响应时间必须采用 HH:MM 格式")
+    hour = int(value[:2])
+    minute = int(value[3:])
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        raise ValueError("需求响应时间必须采用 HH:MM 格式")
+    return hour * 60 + minute
 
 
 class Snapshot(BaseModel):

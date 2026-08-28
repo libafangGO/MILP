@@ -80,6 +80,7 @@ class DynamicTariffResponse(BaseModel):
     interval_minutes: int
     source: str
     unit: str
+    conversion: str
     points: list[DynamicTariffPoint]
 
 

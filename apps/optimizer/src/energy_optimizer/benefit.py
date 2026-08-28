@@ -6,7 +6,13 @@ from energy_core.timegrid import DELTA_T_HOURS
 from energy_domain import BenefitResult, DispatchPlan, SnapshotContent
 
 
-def calculate_dispatch_benefit(snapshot: SnapshotContent, plan: DispatchPlan) -> BenefitResult:
+def calculate_dispatch_benefit(
+    snapshot: SnapshotContent,
+    plan: DispatchPlan,
+    *,
+    charge_start_count: int,
+    discharge_start_count: int,
+) -> BenefitResult:
     """按 docs/03 §2.7 与 §6.4 计算同口径日收益。"""
     baseline_energy_cost_yuan = 0.0
     baseline_export_revenue_yuan = 0.0
@@ -46,8 +52,15 @@ def calculate_dispatch_benefit(snapshot: SnapshotContent, plan: DispatchPlan) ->
         optimized_energy_cost_yuan - optimized_export_revenue_yuan + dr_execution_cost_yuan
     )
     degradation_cost_yuan = throughput_kwh * snapshot.storage_spec.degradation_cost_per_kwh
+    charge_start_cost_yuan = (
+        charge_start_count * snapshot.parameters.effective_charge_start_cost_yuan_per_start
+    )
+    discharge_start_cost_yuan = (
+        discharge_start_count * snapshot.parameters.effective_discharge_start_cost_yuan_per_start
+    )
+    storage_start_cost_yuan = charge_start_cost_yuan + discharge_start_cost_yuan
     gross_benefit_yuan = baseline_cost_yuan - optimized_cost_yuan
-    net_benefit_yuan = gross_benefit_yuan - degradation_cost_yuan
+    net_benefit_yuan = gross_benefit_yuan - degradation_cost_yuan - storage_start_cost_yuan
     equivalent_cycles = (
         throughput_kwh / (2.0 * snapshot.storage_spec.capacity_kwh)
         if snapshot.storage_spec.capacity_kwh > 0
@@ -64,9 +77,17 @@ def calculate_dispatch_benefit(snapshot: SnapshotContent, plan: DispatchPlan) ->
         export_revenue_yuan=optimized_export_revenue_yuan,
         dr_execution_cost_yuan=dr_execution_cost_yuan,
         degradation_cost_yuan=degradation_cost_yuan,
+        charge_start_count=charge_start_count,
+        discharge_start_count=discharge_start_count,
+        charge_start_cost_yuan=charge_start_cost_yuan,
+        discharge_start_cost_yuan=discharge_start_cost_yuan,
+        storage_start_cost_yuan=storage_start_cost_yuan,
         gross_benefit_yuan=gross_benefit_yuan,
         net_benefit_yuan=net_benefit_yuan,
         throughput_kwh=throughput_kwh,
         equivalent_cycles=equivalent_cycles,
-        calculation_note="阶段一口径：无储能基线，电量费 - 上网收益，净收益扣除储能吞吐衰减成本。",
+        calculation_note=(
+            "阶段一口径：无储能基线，电量费 - 上网收益，"
+            "净收益扣除储能吞吐衰减和启动成本。"
+        ),
     )

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from datetime import date
+from itertools import pairwise
 
+import pyomo.environ as pyo
 import pytest
 
+from energy_core.errors import InfeasibleError
 from energy_core.timegrid import DELTA_T_HOURS, POINTS_PER_DAY, day_grid
 from energy_domain import (
     GridConnection,
@@ -17,9 +20,22 @@ from energy_domain import (
 )
 from energy_optimizer import solve_dispatch
 from energy_optimizer.benefit import calculate_dispatch_benefit
+from energy_optimizer.horizon_model import _build_horizon_model
+from energy_optimizer.model import (
+    _build_model,
+    _clean,
+    _extract_storage_start_counts,
+    _marginal_benefit,
+    _to_horizon_input,
+)
 from energy_optimizer.validator import DispatchValidationError, validate_dispatch_plan
 
 DEMO_DAY = date(2026, 8, 5)
+
+
+def test_solver_micro_negative_residual_is_cleaned_but_real_negative_is_not() -> None:
+    assert _clean(-2.3e-7) == 0.0
+    assert _clean(-1.0e-4) == pytest.approx(-1.0e-4)
 
 
 def make_snapshot(
@@ -41,6 +57,14 @@ def make_snapshot(
     dr_max_kw: float | None = None,
     dr_energy_kwh: float | None = None,
     dr_execution_cost_yuan_per_kwh: float | None = None,
+    storage_switch_cost_yuan_per_transition: float = 0.0,
+    dispatch_reserve_ratio: float = 0.0,
+    min_charge_kw: float = 0.0,
+    min_discharge_kw: float = 0.0,
+    charge_start_cost_yuan_per_start: float | None = None,
+    discharge_start_cost_yuan_per_start: float | None = None,
+    available_charge_kw: list[float] | None = None,
+    available_discharge_kw: list[float] | None = None,
 ) -> SnapshotContent:
     grid = day_grid(DEMO_DAY)
     return SnapshotContent(
@@ -69,8 +93,8 @@ def make_snapshot(
             export_limit_kw=500.0,
         ),
         initial_soc_percent=initial_soc_percent,
-        available_charge_kw=[max_charge_kw] * POINTS_PER_DAY,
-        available_discharge_kw=[max_discharge_kw] * POINTS_PER_DAY,
+        available_charge_kw=available_charge_kw or [max_charge_kw] * POINTS_PER_DAY,
+        available_discharge_kw=available_discharge_kw or [max_discharge_kw] * POINTS_PER_DAY,
         parameters=OptimizationParameters(
             objective_profile=objective_profile,
             terminal_soc_tolerance_percent=terminal_tolerance_percent,
@@ -83,6 +107,12 @@ def make_snapshot(
             dr_max_kw=dr_max_kw,
             dr_energy_kwh=dr_energy_kwh,
             dr_execution_cost_yuan_per_kwh=dr_execution_cost_yuan_per_kwh,
+            storage_switch_cost_yuan_per_transition=storage_switch_cost_yuan_per_transition,
+            dispatch_reserve_ratio=dispatch_reserve_ratio,
+            min_charge_kw=min_charge_kw,
+            min_discharge_kw=min_discharge_kw,
+            charge_start_cost_yuan_per_start=charge_start_cost_yuan_per_start,
+            discharge_start_cost_yuan_per_start=discharge_start_cost_yuan_per_start,
         ),
     )
 
@@ -103,6 +133,29 @@ def test_golden_two_slot_arbitrage_is_hand_calculable() -> None:
     assert ReasonCode.HIGH_PRICE_DISCHARGE in result.plan.points[1].reason_codes
     assert result.benefit.net_benefit_yuan > 0
     validate_dispatch_plan(snapshot, result.plan)
+
+
+def test_horizon_core_preserves_day_ahead_solution() -> None:
+    prices = [0.2, 1.5] + [1.49] * (POINTS_PER_DAY - 2)
+    snapshot = make_snapshot(prices=prices)
+    expected = solve_dispatch(snapshot)
+    model = _build_horizon_model(_to_horizon_input(snapshot))
+
+    results = pyo.SolverFactory("highs").solve(model)
+
+    assert str(results.solver.termination_condition).lower() == "optimal"
+    assert [pyo.value(model.charge_kw[index]) for index in model.t] == pytest.approx(
+        [point.charge_kw for point in expected.plan.points]
+    )
+    assert [pyo.value(model.discharge_kw[index]) for index in model.t] == pytest.approx(
+        [point.discharge_kw for point in expected.plan.points]
+    )
+    assert [pyo.value(model.energy_kwh[index]) for index in model.t] == pytest.approx(
+        [
+            snapshot.storage_spec.energy_at(point.planned_soc_percent)
+            for point in expected.plan.points
+        ]
+    )
 
 
 def test_flat_price_does_not_create_cycle() -> None:
@@ -158,6 +211,131 @@ def test_high_degradation_cost_blocks_low_spread_cycle() -> None:
     assert result.benefit.net_benefit_yuan == pytest.approx(0.0)
 
 
+def test_legacy_start_cost_reduces_adjacent_charge_discharge_flips() -> None:
+    prices = [0.2, 1.0] * (POINTS_PER_DAY // 2)
+    without_penalty = solve_dispatch(
+        make_snapshot(
+            prices=prices,
+            capacity_kwh=1000.0,
+            max_charge_kw=100.0,
+            max_discharge_kw=100.0,
+        )
+    )
+    with_penalty = solve_dispatch(
+        make_snapshot(
+            prices=prices,
+            capacity_kwh=1000.0,
+            max_charge_kw=100.0,
+            max_discharge_kw=100.0,
+            storage_switch_cost_yuan_per_transition=100.0,
+        )
+    )
+
+    without_flips = _adjacent_charge_discharge_flips(without_penalty.plan.points)
+    with_flips = _adjacent_charge_discharge_flips(with_penalty.plan.points)
+    assert without_flips > 10
+    assert with_flips <= 2
+    assert with_flips < without_flips
+
+
+def test_dispatch_reserve_reduces_day_ahead_charge_limit() -> None:
+    result = solve_dispatch(
+        make_snapshot(
+            prices=[0.1, 1.5] + [1.49] * (POINTS_PER_DAY - 2),
+            dispatch_reserve_ratio=0.2,
+        )
+    )
+
+    assert result.plan.points[0].charge_kw == pytest.approx(80.0, abs=1e-6)
+
+
+def test_available_power_remains_tighter_than_reserved_rating() -> None:
+    result = solve_dispatch(
+        make_snapshot(
+            prices=[0.1, 1.5] + [1.49] * (POINTS_PER_DAY - 2),
+            dispatch_reserve_ratio=0.2,
+            available_charge_kw=[50.0] + [100.0] * (POINTS_PER_DAY - 1),
+        )
+    )
+
+    assert result.plan.points[0].charge_kw == pytest.approx(50.0, abs=1e-6)
+
+
+def test_available_power_below_minimum_charge_forces_idle() -> None:
+    result = solve_dispatch(
+        make_snapshot(
+            prices=[0.1, 1.5] + [1.49] * (POINTS_PER_DAY - 2),
+            min_charge_kw=20.0,
+            available_charge_kw=[10.0] + [100.0] * (POINTS_PER_DAY - 1),
+        )
+    )
+
+    assert result.plan.points[0].charge_kw == pytest.approx(0.0)
+
+
+def test_hard_import_cap_is_infeasible_when_available_discharge_is_below_minimum() -> None:
+    snapshot = make_snapshot(
+        load_kw=500.0,
+        objective_profile=ObjectiveProfile.DEMAND_CAPACITY_CONTROL,
+        grid_import_cap_kw=400.0,
+        min_discharge_kw=20.0,
+        available_discharge_kw=[10.0] * POINTS_PER_DAY,
+    )
+
+    with pytest.raises(InfeasibleError):
+        solve_dispatch(snapshot)
+
+
+def test_storage_state_transitions_create_exact_directional_starts() -> None:
+    model = _build_model(make_snapshot())
+    states = [
+        (0, 0, 1),
+        (1, 0, 0),
+        (0, 0, 1),
+        (0, 1, 0),
+        (0, 0, 1),
+        (1, 0, 0),
+        (0, 1, 0),
+        (1, 0, 0),
+    ]
+    expected_charge_starts = [0, 1, 0, 0, 0, 1, 0, 1]
+    expected_discharge_starts = [0, 0, 0, 1, 0, 0, 1, 0]
+    for index in model.t:
+        charge_on, discharge_on, idle_on = states[index] if index < len(states) else (0, 0, 1)
+        model.charge_on[index].fix(charge_on)
+        model.discharge_on[index].fix(discharge_on)
+        model.idle_on[index].fix(idle_on)
+
+    pyo.SolverFactory("highs").solve(model)
+
+    charge_starts = [round(pyo.value(model.charge_start[index])) for index in range(len(states))]
+    discharge_starts = [
+        round(pyo.value(model.discharge_start[index])) for index in range(len(states))
+    ]
+    assert charge_starts == expected_charge_starts
+    assert discharge_starts == expected_discharge_starts
+    assert _extract_storage_start_counts(model) == (3, 2)
+
+
+@pytest.mark.parametrize(
+    ("initial_state", "expected_counts"),
+    [((1, 0, 0), (1, 0)), ((0, 1, 0), (0, 1))],
+)
+def test_initial_storage_state_starts_from_idle(
+    initial_state: tuple[int, int, int], expected_counts: tuple[int, int]
+) -> None:
+    model = _build_model(make_snapshot())
+    for index in model.t:
+        charge_on, discharge_on, idle_on = initial_state if index == 0 else (0, 0, 1)
+        model.charge_on[index].fix(charge_on)
+        model.discharge_on[index].fix(discharge_on)
+        model.idle_on[index].fix(idle_on)
+
+    pyo.SolverFactory("highs").solve(model)
+
+    assert _extract_storage_start_counts(model) == expected_counts
+
+
 def test_96_point_clear_arbitrage_solves_under_10_seconds() -> None:
     prices = [0.25] * 32 + [1.4] * 32 + [0.65] * 32
     snapshot = make_snapshot(prices=prices, capacity_kwh=4000.0, max_charge_kw=2000.0)
@@ -171,19 +349,80 @@ def test_96_point_clear_arbitrage_solves_under_10_seconds() -> None:
     validate_dispatch_plan(snapshot, result.plan)
 
 
+def _adjacent_charge_discharge_flips(points: list[object]) -> int:
+    modes = [
+        1 if point.discharge_kw > 1e-6 else -1 if point.charge_kw > 1e-6 else 0
+        for point in points
+    ]
+    return sum(
+        1
+        for previous, current in pairwise(modes)
+        if previous * current == -1
+    )
+
+
 def test_benefit_reconciliation_matches_contract() -> None:
     prices = [0.2, 1.5] + [0.6] * (POINTS_PER_DAY - 2)
     snapshot = make_snapshot(prices=prices)
     result = solve_dispatch(snapshot)
 
-    benefit = calculate_dispatch_benefit(snapshot, result.plan)
+    benefit = calculate_dispatch_benefit(
+        snapshot,
+        result.plan,
+        charge_start_count=result.benefit.charge_start_count,
+        discharge_start_count=result.benefit.discharge_start_count,
+    )
 
     assert benefit.gross_benefit_yuan == pytest.approx(
         benefit.baseline_cost_yuan - benefit.optimized_cost_yuan
     )
     assert benefit.net_benefit_yuan == pytest.approx(
-        benefit.gross_benefit_yuan - benefit.degradation_cost_yuan
+        benefit.gross_benefit_yuan
+        - benefit.degradation_cost_yuan
+        - benefit.storage_start_cost_yuan
     )
+
+
+def test_benefit_deducts_real_start_cost_from_net_benefit() -> None:
+    result = solve_dispatch(
+        make_snapshot(
+            prices=[0.2, 1.5] + [1.49] * (POINTS_PER_DAY - 2),
+            storage_switch_cost_yuan_per_transition=0.0,
+            charge_start_cost_yuan_per_start=3.0,
+            discharge_start_cost_yuan_per_start=5.0,
+        )
+    )
+
+    assert result.benefit.storage_start_cost_yuan == pytest.approx(
+        result.benefit.charge_start_count * 3.0 + result.benefit.discharge_start_count * 5.0
+    )
+    assert result.benefit.net_benefit_yuan == pytest.approx(
+        result.benefit.gross_benefit_yuan
+        - result.benefit.degradation_cost_yuan
+        - result.benefit.storage_start_cost_yuan
+    )
+
+
+def test_marginal_benefit_deducts_start_cost_at_starting_point() -> None:
+    snapshot = make_snapshot(
+        prices=[0.2] * POINTS_PER_DAY,
+        charge_start_cost_yuan_per_start=3.0,
+        discharge_start_cost_yuan_per_start=5.0,
+    )
+
+    marginal_benefit = _marginal_benefit(
+        snapshot,
+        index=0,
+        charge_kw=100.0,
+        discharge_kw=0.0,
+        grid_import_kw=600.0,
+        grid_export_kw=0.0,
+        dr_kw=0.0,
+        charge_start=True,
+        discharge_start=False,
+    )
+
+    assert marginal_benefit == pytest.approx(-8.0)
 
 
 def test_validator_rejects_broken_power_balance() -> None:
@@ -213,6 +452,49 @@ def test_validator_rejects_export_limit_violation() -> None:
     broken.points[0].grid_export_kw = snapshot.grid_connection.export_limit_kw + 1.0
 
     with pytest.raises(DispatchValidationError, match="上网功率"):
+        validate_dispatch_plan(snapshot, broken)
+
+
+def test_validator_rejects_dispatch_reserve_power_violation() -> None:
+    snapshot = make_snapshot(
+        prices=[0.1, 1.5] + [1.49] * (POINTS_PER_DAY - 2),
+        dispatch_reserve_ratio=0.2,
+    )
+    broken = solve_dispatch(snapshot).plan.model_copy(deep=True)
+    broken.points[0].charge_kw = 80.1
+
+    with pytest.raises(DispatchValidationError, match="日前充电功率上限"):
+        validate_dispatch_plan(snapshot, broken)
+
+
+def test_validator_rejects_simultaneous_charge_and_discharge() -> None:
+    snapshot = make_snapshot(prices=[0.1, 1.5] + [1.49] * (POINTS_PER_DAY - 2))
+    broken = solve_dispatch(snapshot).plan.model_copy(deep=True)
+    broken.points[0].discharge_kw = 1.0
+
+    with pytest.raises(DispatchValidationError, match="违反充放互斥"):
+        validate_dispatch_plan(snapshot, broken)
+
+
+def test_validator_rejects_charge_below_minimum_dispatch_power() -> None:
+    snapshot = make_snapshot(
+        prices=[0.1, 1.5] + [1.49] * (POINTS_PER_DAY - 2), min_charge_kw=20.0
+    )
+    broken = solve_dispatch(snapshot).plan.model_copy(deep=True)
+    broken.points[0].charge_kw = 10.0
+
+    with pytest.raises(DispatchValidationError, match="低于最小充电功率"):
+        validate_dispatch_plan(snapshot, broken)
+
+
+def test_validator_rejects_discharge_below_minimum_dispatch_power() -> None:
+    snapshot = make_snapshot(
+        prices=[0.1, 1.5] + [1.49] * (POINTS_PER_DAY - 2), min_discharge_kw=20.0
+    )
+    broken = solve_dispatch(snapshot).plan.model_copy(deep=True)
+    broken.points[1].discharge_kw = 10.0
+
+    with pytest.raises(DispatchValidationError, match="低于最小放电功率"):
         validate_dispatch_plan(snapshot, broken)
 
 

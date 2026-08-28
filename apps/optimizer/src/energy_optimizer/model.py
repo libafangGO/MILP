@@ -6,7 +6,9 @@ from time import perf_counter
 from typing import Any
 
 import pyomo.environ as pyo  # type: ignore[import-untyped]
+from pyomo.contrib.solver.common.util import NoFeasibleSolutionError
 
+from energy_core.errors import InfeasibleError
 from energy_core.timegrid import DELTA_T_HOURS, POINTS_PER_DAY
 from energy_domain import (
     DispatchPlan,
@@ -17,12 +19,17 @@ from energy_domain import (
     ReasonCode,
     SnapshotContent,
     SolveStatus,
+    StorageOperatingState,
 )
 from energy_optimizer.benefit import calculate_dispatch_benefit
+from energy_optimizer.horizon_model import DispatchHorizonInput, _build_horizon_model
 from energy_optimizer.result import OptimizationResult
 from energy_optimizer.validator import validate_dispatch_plan
 
-_NUMERIC_ZERO = 1e-7
+# HiGHS may return sub-micro-unit residuals on non-negative variables.
+# Treat only this numerical noise as zero; larger negative values remain
+# visible so domain validation can reject a genuinely invalid solution.
+_NUMERIC_ZERO = 1e-6
 
 
 class OptimizationSolveError(RuntimeError):
@@ -37,7 +44,13 @@ def solve_dispatch(snapshot: SnapshotContent) -> OptimizationResult:
     solver.options["mip_rel_gap"] = snapshot.parameters.mip_gap
 
     start = perf_counter()
-    results = solver.solve(pyomo_model, tee=False)
+    try:
+        results = solver.solve(pyomo_model, tee=False)
+    except NoFeasibleSolutionError as exc:
+        raise InfeasibleError(
+            "当前策略配置无可行解，请放宽峰值上限或需求响应目标",
+            conflicting_constraints=_conflicting_constraints(snapshot),
+        ) from exc
     solve_seconds = perf_counter() - start
     status = _map_status(results)
 
@@ -59,22 +72,37 @@ def solve_dispatch(snapshot: SnapshotContent) -> OptimizationResult:
     )
     plan = _extract_plan(snapshot, pyomo_model, run.id)
     validate_dispatch_plan(snapshot, plan)
-    benefit = calculate_dispatch_benefit(snapshot, plan)
+    charge_start_count, discharge_start_count = _extract_storage_start_counts(pyomo_model)
+    benefit = calculate_dispatch_benefit(
+        snapshot,
+        plan,
+        charge_start_count=charge_start_count,
+        discharge_start_count=discharge_start_count,
+    )
     return OptimizationResult(run=run, plan=plan, benefit=benefit)
 
 
-def _build_model(snapshot: SnapshotContent) -> pyo.ConcreteModel:
+def _conflicting_constraints(snapshot: SnapshotContent) -> list[str]:
+    constraints: list[str] = []
+    params = snapshot.parameters
+    if params.grid_import_cap_kw is not None:
+        constraints.append("grid_import_cap_kw")
+    if params.dr_energy_kwh is not None:
+        constraints.append("dr_energy_kwh")
+    if params.terminal_soc_policy.value == "EQUAL_INITIAL":
+        constraints.append("terminal_soc_policy")
+    if not constraints:
+        constraints.append("storage_physical_limits")
+    return constraints
+
+
+def _build_model_legacy(snapshot: SnapshotContent) -> pyo.ConcreteModel:
     spec = snapshot.storage_spec
     params = snapshot.parameters
     min_energy_kwh = spec.energy_at(spec.soc_min_percent)
     max_energy_kwh = spec.energy_at(spec.soc_max_percent)
     initial_energy_kwh = spec.energy_at(snapshot.initial_soc_percent)
-    charge_limits_kw = [
-        min(spec.max_charge_kw, available) for available in snapshot.available_charge_kw
-    ]
-    discharge_limits_kw = [
-        min(spec.max_discharge_kw, available) for available in snapshot.available_discharge_kw
-    ]
+    charge_limits_kw, discharge_limits_kw = _storage_power_limits_kw(snapshot)
 
     model = pyo.ConcreteModel()
     model.t = pyo.RangeSet(0, POINTS_PER_DAY - 1)
@@ -103,7 +131,11 @@ def _build_model(snapshot: SnapshotContent) -> pyo.ConcreteModel:
         domain=pyo.NonNegativeReals,
         bounds=(min_energy_kwh, max_energy_kwh),
     )
-    model.storage_mode = pyo.Var(model.t, domain=pyo.Binary)
+    model.charge_on = pyo.Var(model.t, domain=pyo.Binary)
+    model.discharge_on = pyo.Var(model.t, domain=pyo.Binary)
+    model.idle_on = pyo.Var(model.t, domain=pyo.Binary)
+    model.charge_start = pyo.Var(model.t, domain=pyo.Binary)
+    model.discharge_start = pyo.Var(model.t, domain=pyo.Binary)
     model.grid_mode = pyo.Var(model.t, domain=pyo.Binary)
     model.pv_curtail_kw = pyo.Var(
         model.t,
@@ -141,17 +173,71 @@ def _build_model(snapshot: SnapshotContent) -> pyo.ConcreteModel:
         )
 
     model.soc_evolution = pyo.Constraint(model.t, rule=soc_rule)
-    model.charge_mutex = pyo.Constraint(
+    model.storage_state = pyo.Constraint(
         model.t,
         rule=lambda model_ref, t: (
-            model_ref.charge_kw[t] <= charge_limits_kw[t] * model_ref.storage_mode[t]
+            model_ref.charge_on[t] + model_ref.discharge_on[t] + model_ref.idle_on[t] == 1
         ),
     )
-    model.discharge_mutex = pyo.Constraint(
+    model.charge_minimum = pyo.Constraint(
         model.t,
         rule=lambda model_ref, t: (
-            model_ref.discharge_kw[t] <= discharge_limits_kw[t] * (1 - model_ref.storage_mode[t])
+            model_ref.charge_kw[t] >= params.min_charge_kw * model_ref.charge_on[t]
         ),
+    )
+    model.charge_maximum = pyo.Constraint(
+        model.t,
+        rule=lambda model_ref, t: (
+            model_ref.charge_kw[t] <= charge_limits_kw[t] * model_ref.charge_on[t]
+        ),
+    )
+    model.discharge_minimum = pyo.Constraint(
+        model.t,
+        rule=lambda model_ref, t: (
+            model_ref.discharge_kw[t] >= params.min_discharge_kw * model_ref.discharge_on[t]
+        ),
+    )
+    model.discharge_maximum = pyo.Constraint(
+        model.t,
+        rule=lambda model_ref, t: (
+            model_ref.discharge_kw[t] <= discharge_limits_kw[t] * model_ref.discharge_on[t]
+        ),
+    )
+    model.charge_start_initial = pyo.Constraint(
+        expr=model.charge_start[0] == model.charge_on[0]
+    )
+    model.discharge_start_initial = pyo.Constraint(
+        expr=model.discharge_start[0] == model.discharge_on[0]
+    )
+    transition_t = pyo.RangeSet(1, POINTS_PER_DAY - 1)
+    model.charge_start_lower = pyo.Constraint(
+        transition_t,
+        rule=lambda model_ref, t: (
+            model_ref.charge_start[t] >= model_ref.charge_on[t] - model_ref.charge_on[t - 1]
+        ),
+    )
+    model.charge_start_current_upper = pyo.Constraint(
+        transition_t,
+        rule=lambda model_ref, t: model_ref.charge_start[t] <= model_ref.charge_on[t],
+    )
+    model.charge_start_previous_upper = pyo.Constraint(
+        transition_t,
+        rule=lambda model_ref, t: model_ref.charge_start[t] <= 1 - model_ref.charge_on[t - 1],
+    )
+    model.discharge_start_lower = pyo.Constraint(
+        transition_t,
+        rule=lambda model_ref, t: (
+            model_ref.discharge_start[t]
+            >= model_ref.discharge_on[t] - model_ref.discharge_on[t - 1]
+        ),
+    )
+    model.discharge_start_current_upper = pyo.Constraint(
+        transition_t,
+        rule=lambda model_ref, t: model_ref.discharge_start[t] <= model_ref.discharge_on[t],
+    )
+    model.discharge_start_previous_upper = pyo.Constraint(
+        transition_t,
+        rule=lambda model_ref, t: model_ref.discharge_start[t] <= 1 - model_ref.discharge_on[t - 1],
     )
     model.import_mutex = pyo.Constraint(
         model.t,
@@ -210,10 +296,67 @@ def _build_model(snapshot: SnapshotContent) -> pyo.ConcreteModel:
         + (
             (params.demand_price_yuan_per_kw_day or 0.0)
             * getattr(model, "peak_import_kw", 0.0)
-        ),
+        )
+        + params.effective_charge_start_cost_yuan_per_start
+        * sum(model.charge_start[t] for t in model.t)
+        + params.effective_discharge_start_cost_yuan_per_start
+        * sum(model.discharge_start[t] for t in model.t),
         sense=pyo.minimize,
     )
     return model
+
+
+def _to_horizon_input(snapshot: SnapshotContent) -> DispatchHorizonInput:
+    charge_limits_kw, discharge_limits_kw = _storage_power_limits_kw(snapshot)
+    params = snapshot.parameters
+    uses_demand_capacity = _uses_demand_capacity(params.objective_profile)
+    return DispatchHorizonInput(
+        forecast_load_kw=snapshot.forecast_load_kw,
+        forecast_pv_kw=snapshot.forecast_pv_kw,
+        tariff_price_yuan_per_kwh=snapshot.tariff_price_yuan_per_kwh,
+        export_price_yuan_per_kwh=snapshot.export_price_yuan_per_kwh,
+        storage_spec=snapshot.storage_spec,
+        grid_connection=snapshot.grid_connection,
+        initial_soc_percent=snapshot.initial_soc_percent,
+        charge_limits_kw=charge_limits_kw,
+        discharge_limits_kw=discharge_limits_kw,
+        min_charge_kw=params.min_charge_kw,
+        min_discharge_kw=params.min_discharge_kw,
+        previous_storage_state=StorageOperatingState.IDLE,
+        terminal_target_soc_percent=snapshot.initial_soc_percent,
+        terminal_tolerance_percent=params.terminal_soc_tolerance_percent,
+        dr_limits_kw=_dr_limits_kw(snapshot),
+        dr_energy_kwh=params.dr_energy_kwh,
+        grid_import_cap_kw=(params.grid_import_cap_kw if uses_demand_capacity else None),
+        demand_price_yuan_per_kw_day=(
+            params.demand_price_yuan_per_kw_day if uses_demand_capacity else None
+        ),
+        charge_start_cost_yuan_per_start=params.effective_charge_start_cost_yuan_per_start,
+        discharge_start_cost_yuan_per_start=params.effective_discharge_start_cost_yuan_per_start,
+        degradation_cost_per_kwh=snapshot.storage_spec.degradation_cost_per_kwh,
+        dr_execution_cost_yuan_per_kwh=params.dr_execution_cost_yuan_per_kwh or 0.0,
+    )
+
+
+def _build_model(snapshot: SnapshotContent) -> pyo.ConcreteModel:
+    return _build_horizon_model(_to_horizon_input(snapshot))
+
+
+def _storage_power_limits_kw(snapshot: SnapshotContent) -> tuple[list[float], list[float]]:
+    ratio = snapshot.parameters.dispatch_reserve_ratio
+    da_charge_max = snapshot.storage_spec.max_charge_kw * (1.0 - ratio)
+    da_discharge_max = snapshot.storage_spec.max_discharge_kw * (1.0 - ratio)
+    return (
+        [min(da_charge_max, available) for available in snapshot.available_charge_kw],
+        [min(da_discharge_max, available) for available in snapshot.available_discharge_kw],
+    )
+
+
+def _extract_storage_start_counts(model: pyo.ConcreteModel) -> tuple[int, int]:
+    return (
+        sum(round(float(pyo.value(model.charge_start[t]))) for t in model.t),
+        sum(round(float(pyo.value(model.discharge_start[t]))) for t in model.t),
+    )
 
 
 def _extract_plan(
@@ -229,6 +372,8 @@ def _extract_plan(
         grid_export_kw = _clean(pyo.value(model.grid_export_kw[index]))
         pv_curtail_kw = _clean(pyo.value(model.pv_curtail_kw[index]))
         dr_kw = _clean(pyo.value(model.dr_kw[index]))
+        charge_start = round(float(pyo.value(model.charge_start[index]))) == 1
+        discharge_start = round(float(pyo.value(model.discharge_start[index]))) == 1
         planned_soc_percent = snapshot.storage_spec.soc_at(
             _clean(pyo.value(model.energy_kwh[index]))
         )
@@ -261,6 +406,8 @@ def _extract_plan(
                     grid_import_kw,
                     grid_export_kw,
                     dr_kw,
+                    charge_start=charge_start,
+                    discharge_start=discharge_start,
                 ),
             )
         )
@@ -312,6 +459,9 @@ def _marginal_benefit(
     grid_import_kw: float,
     grid_export_kw: float,
     dr_kw: float,
+    *,
+    charge_start: bool = False,
+    discharge_start: bool = False,
 ) -> float:
     load_kw = snapshot.forecast_load_kw[index]
     pv_kw = snapshot.forecast_pv_kw[index]
@@ -331,7 +481,21 @@ def _marginal_benefit(
     dr_cost_yuan = (
         dr_kw * (snapshot.parameters.dr_execution_cost_yuan_per_kwh or 0.0) * DELTA_T_HOURS
     )
-    return baseline_cost_yuan - optimized_cost_yuan - degradation_cost_yuan - dr_cost_yuan
+    start_cost_yuan = (
+        (snapshot.parameters.effective_charge_start_cost_yuan_per_start if charge_start else 0.0)
+        + (
+            snapshot.parameters.effective_discharge_start_cost_yuan_per_start
+            if discharge_start
+            else 0.0
+        )
+    )
+    return (
+        baseline_cost_yuan
+        - optimized_cost_yuan
+        - degradation_cost_yuan
+        - dr_cost_yuan
+        - start_cost_yuan
+    )
 
 
 def _uses_demand_capacity(objective_profile: ObjectiveProfile) -> bool:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
-from datetime import datetime
+from collections.abc import Callable, Iterator
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -136,3 +136,21 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
         yield test_client
 
     get_settings.cache_clear()
+
+
+@pytest.fixture
+def seed_telemetry() -> Iterator[Callable[[date, int], None]]:
+    """返回向当前测试库预置 CityLearn 遥测的辅助函数。
+
+    替代已移除的 `/scenarios/{id}:run` 数据预置路径。
+    """
+    from energy_api.db.session import session_scope
+    from energy_api.repositories import TelemetryRepository
+    from energy_simulator import default_scenario, generate_scenario_telemetry
+
+    def _seed(start_date: date, days: int) -> None:
+        batch = generate_scenario_telemetry(default_scenario(), start_date, days)
+        with session_scope() as session:
+            TelemetryRepository(session).upsert_many(batch.points)
+
+    yield _seed

@@ -23,10 +23,43 @@ def forecast_load_same_time_average(
     *,
     actuals: list[TelemetryPoint] | None = None,
 ) -> BaselineForecast:
+    """负荷朴素基线：按同类时刻（小时:分钟）对历史负荷取均值。"""
+    return _same_time_average(
+        run_id, history, horizon_start, horizon_end, "mp_load_total", actuals=actuals
+    )
+
+
+def forecast_pv_same_time_average(
+    run_id: str,
+    history: list[TelemetryPoint],
+    horizon_start: datetime,
+    horizon_end: datetime,
+    *,
+    actuals: list[TelemetryPoint] | None = None,
+) -> BaselineForecast:
+    """光伏朴素基线：按同类时刻对历史光伏出力取均值。
+
+    与负荷基线同构，只消费历史实测，不使用未来气象，
+    避免“用当天实测辐照度反推光伏”造成的后见之明。
+    """
+    return _same_time_average(
+        run_id, history, horizon_start, horizon_end, "mp_pv_power", actuals=actuals
+    )
+
+
+def _same_time_average(
+    run_id: str,
+    history: list[TelemetryPoint],
+    horizon_start: datetime,
+    horizon_end: datetime,
+    point_id: str,
+    *,
+    actuals: list[TelemetryPoint] | None,
+) -> BaselineForecast:
     horizon = _horizon_points(horizon_start, horizon_end)
     by_slot: dict[tuple[int, int], list[float]] = {}
     for point in history:
-        if point.point_id != "mp_load_total":
+        if point.point_id != point_id:
             continue
         by_slot.setdefault((point.ts.hour, point.ts.minute), []).append(point.value)
 
@@ -34,7 +67,9 @@ def forecast_load_same_time_average(
     for ts in horizon:
         samples = by_slot.get((ts.hour, ts.minute), [])
         if not samples:
-            raise ValueError(f"缺少负荷同类时刻历史样本：{ts.hour:02d}:{ts.minute:02d}")
+            raise ValueError(
+                f"缺少 {point_id} 同类时刻历史样本：{ts.hour:02d}:{ts.minute:02d}"
+            )
         points.append(
             ForecastPoint(
                 run_id=run_id,
@@ -45,40 +80,6 @@ def forecast_load_same_time_average(
             )
         )
     return BaselineForecast(points=points, metrics=_metrics(points, actuals, len(history)))
-
-
-def forecast_pv_physical(
-    run_id: str,
-    weather: list[TelemetryPoint],
-    horizon_start: datetime,
-    horizon_end: datetime,
-    *,
-    actuals: list[TelemetryPoint] | None = None,
-) -> BaselineForecast:
-    horizon = _horizon_points(horizon_start, horizon_end)
-    irradiance = _values_by_ts(weather, "mp_weather_irradiance")
-    temperature = _values_by_ts(weather, "mp_weather_temperature")
-
-    points: list[ForecastPoint] = []
-    for ts in horizon:
-        ghi = irradiance.get(ts)
-        temp = temperature.get(ts)
-        if ghi is None or temp is None:
-            raise ValueError(f"缺少光伏物理预测所需气象点：{ts.isoformat()}")
-        temperature_factor = max(0.82, min(1.02, 1.0 - 0.004 * max(temp - 25.0, 0.0)))
-        pv_kw = 2000.0 * (ghi / 1000.0) * temperature_factor * 0.96
-        if ghi == 0.0:
-            pv_kw = 0.0
-        points.append(
-            ForecastPoint(
-                run_id=run_id,
-                ts=ts,
-                p50=round(max(0.0, min(1800.0, pv_kw)), 6),
-                confidence=Confidence.HIGH,
-                confidence_score=0.78,
-            )
-        )
-    return BaselineForecast(points=points, metrics=_metrics(points, actuals, len(weather)))
 
 
 def _horizon_points(horizon_start: datetime, horizon_end: datetime) -> list[datetime]:
@@ -92,10 +93,6 @@ def _horizon_points(horizon_start: datetime, horizon_end: datetime) -> list[date
     if len(points) != 96:
         raise ValueError(f"阶段一预测必须为 96 点，收到 {len(points)} 点")
     return points
-
-
-def _values_by_ts(points: list[TelemetryPoint], point_id: str) -> dict[datetime, float]:
-    return {point.ts: point.value for point in points if point.point_id == point_id}
 
 
 def _metrics(

@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/isolarmodel.ts","./src/overview-panel-contract.test.ts","./src/viewmodel.test.ts","./src/vite-env.d.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/isolarmodel.ts","./src/energy-page.test.ts","./src/overview-panel-contract.test.ts","./src/strategy-point-explanation.test.ts","./src/strategyconfig.test.ts","./src/strategypointselection.test.ts","./src/viewmodel.test.ts","./src/api/client.test.ts","./src/vite-env.d.ts"],"version":"5.7.2"}

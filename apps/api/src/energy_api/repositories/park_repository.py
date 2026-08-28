@@ -5,11 +5,15 @@ ORM 行与领域模型的转换集中在此，其他模块只接触领域模型�
 
 from __future__ import annotations
 
-from sqlalchemy import select
+import uuid
+from datetime import datetime
+
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from energy_api.db.models import (
     AssetRow,
+    DeviceParameterVersionRow,
     GridConnectionRow,
     MeterPointRow,
     ParkRow,
@@ -17,11 +21,12 @@ from energy_api.db.models import (
     StorageSpecRow,
 )
 from energy_core.errors import NotFoundError
-from energy_core.timegrid import from_storage
+from energy_core.timegrid import from_storage, to_storage
 from energy_domain import (
     Asset,
     AssetStatus,
     AssetType,
+    DeviceParameterVersion,
     GridConnection,
     MeterPoint,
     MetricCode,
@@ -91,6 +96,86 @@ class ParkRepository:
             park_id=row.park_id,
             capacity_kw=row.capacity_kw,
             export_limit_kw=row.export_limit_kw,
+        )
+
+    def get_device_parameters(
+        self, park_id: str, effective_at: datetime
+    ) -> DeviceParameterVersion:
+        effective_at = to_storage(effective_at)
+        row = self._session.scalars(
+            select(DeviceParameterVersionRow)
+            .where(
+                DeviceParameterVersionRow.park_id == park_id,
+                DeviceParameterVersionRow.effective_from <= effective_at,
+            )
+            .order_by(
+                DeviceParameterVersionRow.effective_from.desc(),
+                DeviceParameterVersionRow.version.desc(),
+            )
+        ).first()
+        if row is not None:
+            return DeviceParameterVersion(
+                id=row.id,
+                park_id=row.park_id,
+                version=row.version,
+                effective_from=from_storage(row.effective_from),
+                created_at=from_storage(row.created_at),
+                storage_spec=StorageSpec.model_validate(row.storage_spec),
+                grid_connection=GridConnection.model_validate(row.grid_connection),
+            )
+
+        storage_spec = self.get_storage_spec(park_id)
+        storage_asset = self.get_asset(storage_spec.asset_id)
+        return DeviceParameterVersion(
+            id=f"legacy-{park_id}",
+            park_id=park_id,
+            version=0,
+            effective_from=storage_asset.effective_from,
+            created_at=storage_asset.effective_from,
+            storage_spec=storage_spec,
+            grid_connection=self.get_grid_connection(park_id),
+        )
+
+    def create_device_parameter_version(
+        self,
+        *,
+        park_id: str,
+        effective_from: datetime,
+        created_at: datetime,
+        storage_spec: StorageSpec,
+        grid_connection: GridConnection,
+    ) -> DeviceParameterVersion:
+        self.get_park(park_id)
+        if storage_spec.asset_id != self.get_storage_spec(park_id).asset_id:
+            raise NotFoundError(
+                "storage_spec.asset_id does not belong to this park", park_id=park_id
+            )
+        if grid_connection.park_id != park_id:
+            raise NotFoundError("grid_connection.park_id does not match park", park_id=park_id)
+        next_version = (self._session.scalar(
+            select(func.max(DeviceParameterVersionRow.version)).where(
+                DeviceParameterVersionRow.park_id == park_id
+            )
+        ) or 0) + 1
+        row = DeviceParameterVersionRow(
+            id=f"dpv_{uuid.uuid4().hex}",
+            park_id=park_id,
+            version=next_version,
+            effective_from=to_storage(effective_from),
+            created_at=to_storage(created_at),
+            storage_spec=storage_spec.model_dump(mode="json"),
+            grid_connection=grid_connection.model_dump(mode="json"),
+        )
+        self._session.add(row)
+        self._session.flush()
+        return DeviceParameterVersion(
+            id=row.id,
+            park_id=park_id,
+            version=next_version,
+            effective_from=effective_from,
+            created_at=created_at,
+            storage_spec=storage_spec,
+            grid_connection=grid_connection,
         )
 
     def list_assets(self, park_id: str) -> list[Asset]:
@@ -202,3 +287,14 @@ class ParkRepository:
                 f"外部编码 {external_code} 未建立测点映射", external_code=external_code
             )
         return row.id
+
+    def park_ids_for_point_ids(self, point_ids: list[str]) -> list[str]:
+        if not point_ids:
+            return []
+        rows = self._session.execute(
+            select(AssetRow.park_id)
+            .join(MeterPointRow, MeterPointRow.asset_id == AssetRow.id)
+            .where(MeterPointRow.id.in_(point_ids))
+            .distinct()
+        ).all()
+        return sorted({row[0] for row in rows})

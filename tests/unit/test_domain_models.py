@@ -185,6 +185,27 @@ class TestBenefitResult:
         )
         assert result.dr_execution_cost_yuan == pytest.approx(100.0)
 
+    def test_accepts_start_cost_in_net_benefit(self) -> None:
+        result = self._benefit(
+            charge_start_count=2,
+            discharge_start_count=1,
+            charge_start_cost_yuan=6.0,
+            discharge_start_cost_yuan=5.0,
+            storage_start_cost_yuan=11.0,
+            net_benefit_yuan=1849.0,
+        )
+
+        assert result.storage_start_cost_yuan == pytest.approx(11.0)
+
+    def test_rejects_start_cost_that_does_not_match_directional_breakdown(self) -> None:
+        with pytest.raises(ValidationError, match="启动成本不勾稽"):
+            self._benefit(
+                charge_start_cost_yuan=6.0,
+                discharge_start_cost_yuan=5.0,
+                storage_start_cost_yuan=10.0,
+                net_benefit_yuan=1850.0,
+            )
+
 
 class TestForecastRun:
     def _run(self, wape: float, baseline_wape: float) -> ForecastRun:

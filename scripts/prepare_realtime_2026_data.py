@@ -19,16 +19,24 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "apps" / "api" / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "apps" / "api" / "src"))
 
-from bootstrap import run_migrations
-from energy_api.db.session import dispose_engine, init_engine, session_scope
-from energy_api.repositories import ScenarioRepository, TelemetryRepository
-from energy_api.seed import seed_default_park
-from energy_core.settings import get_settings
-from energy_domain import Scenario
-from energy_simulator import SimulatedTelemetryBatch, generate_scenario_telemetry
+from bootstrap import run_migrations  # noqa: E402
+
+from energy_api.db.session import dispose_engine, init_engine, session_scope  # noqa: E402
+from energy_api.deps import init_clock  # noqa: E402
+from energy_api.repositories import TelemetryRepository  # noqa: E402
+from energy_api.seed import seed_default_park  # noqa: E402
+from energy_api.services.dashboard_snapshot_builder import (  # noqa: E402
+    rebuild_dashboard_snapshots,
+)
+from energy_core.settings import get_settings  # noqa: E402
+from energy_domain import Scenario  # noqa: E402
+from energy_simulator import (  # noqa: E402
+    SimulatedTelemetryBatch,
+    default_scenario,
+    generate_scenario_telemetry,
+)
 
 YEAR = 2026
-DEFAULT_SCENARIO_ID = "scn_S01"
 START_DATE = date(YEAR, 1, 1)
 DAYS_IN_YEAR = 365
 
@@ -46,16 +54,23 @@ def main() -> int:
 
     init_engine(settings)
     try:
+        clock = init_clock(settings)
         with session_scope() as session:
             seed_default_park(session)
-            scenario = ScenarioRepository(session).get(DEFAULT_SCENARIO_ID)
-            batch = build_year_points(scenario)
+            batch = build_year_points(default_scenario())
             accepted = TelemetryRepository(session).upsert_many(batch.points)
+            rebuild_dashboard_snapshots(
+                session,
+                park_id="park_demo_001",
+                start_date=START_DATE,
+                end_date=START_DATE.replace(month=12, day=31),
+                as_of=clock.now(),
+            )
     finally:
         dispose_engine()
 
     print(
-        f"2026 全年遥测已准备：scenario={DEFAULT_SCENARIO_ID}, "
+        f"2026 全年遥测已准备：scenario={default_scenario().id}, "
         f"days={DAYS_IN_YEAR}, generated={len(batch.points)}, accepted={accepted}, "
         f"fingerprint={batch.fingerprint}"
     )

@@ -89,18 +89,37 @@ class TelemetryRepository:
         ).all()
         return [_to_point(row) for row in rows]
 
+    def query_completed_prefix(
+        self,
+        *,
+        point_ids: list[str],
+        start: datetime,
+        cutoff: datetime,
+        limit: int = 20_000,
+    ) -> list[TelemetryPoint]:
+        """读取严格早于截止时刻的实测前缀，防止日内预测窥视未来。"""
+        return self.query(point_ids=point_ids, start=start, end=cutoff, limit=limit)
+
     def count(self, point_id: str) -> int:
         rows = self._session.scalars(
             select(TelemetryRow.ts).where(TelemetryRow.point_id == point_id)
         ).all()
         return len(rows)
 
-    def latest_by_point_ids(self, point_ids: list[str]) -> dict[str, TelemetryPoint]:
+    def latest_by_point_ids(
+        self,
+        point_ids: list[str],
+        *,
+        as_of: datetime,
+    ) -> dict[str, TelemetryPoint]:
         latest: dict[str, TelemetryPoint] = {}
         for point_id in point_ids:
             row = self._session.scalars(
                 select(TelemetryRow)
-                .where(TelemetryRow.point_id == point_id)
+                .where(
+                    TelemetryRow.point_id == point_id,
+                    TelemetryRow.ts <= to_storage(as_of),
+                )
                 .order_by(TelemetryRow.ts.desc())
                 .limit(1)
             ).first()

@@ -40,22 +40,38 @@ def validate_dispatch_plan(snapshot: SnapshotContent, plan: DispatchPlan) -> Non
 
     tolerance = _tolerance(snapshot)
     spec = snapshot.storage_spec
+    params = snapshot.parameters
     previous_energy_kwh = spec.energy_at(snapshot.initial_soc_percent)
     min_energy_kwh = spec.energy_at(spec.soc_min_percent)
     max_energy_kwh = spec.energy_at(spec.soc_max_percent)
 
     for index, point in enumerate(plan.points):
-        charge_limit_kw = min(spec.max_charge_kw, snapshot.available_charge_kw[index])
-        discharge_limit_kw = min(spec.max_discharge_kw, snapshot.available_discharge_kw[index])
+        da_charge_max = spec.max_charge_kw * (1.0 - params.dispatch_reserve_ratio)
+        da_discharge_max = spec.max_discharge_kw * (1.0 - params.dispatch_reserve_ratio)
+        charge_limit_kw = min(da_charge_max, snapshot.available_charge_kw[index])
+        discharge_limit_kw = min(da_discharge_max, snapshot.available_discharge_kw[index])
 
         if point.charge_kw > charge_limit_kw + tolerance:
             raise DispatchValidationError(
-                f"{point.ts.isoformat()} 充电功率超过上限：{point.charge_kw} > {charge_limit_kw}"
+                f"{point.ts.isoformat()} 日前充电功率上限：{point.charge_kw} > {charge_limit_kw}"
             )
         if point.discharge_kw > discharge_limit_kw + tolerance:
             raise DispatchValidationError(
-                f"{point.ts.isoformat()} 放电功率超过上限："
+                f"{point.ts.isoformat()} 日前放电功率上限："
                 f"{point.discharge_kw} > {discharge_limit_kw}"
+            )
+        if point.charge_kw > tolerance and point.charge_kw + tolerance < params.min_charge_kw:
+            raise DispatchValidationError(
+                f"{point.ts.isoformat()} 充电功率低于最小充电功率："
+                f"{point.charge_kw} < {params.min_charge_kw}"
+            )
+        if (
+            point.discharge_kw > tolerance
+            and point.discharge_kw + tolerance < params.min_discharge_kw
+        ):
+            raise DispatchValidationError(
+                f"{point.ts.isoformat()} 放电功率低于最小放电功率："
+                f"{point.discharge_kw} < {params.min_discharge_kw}"
             )
         if point.grid_import_kw > snapshot.grid_connection.capacity_kw + tolerance:
             raise DispatchValidationError(

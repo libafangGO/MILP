@@ -35,6 +35,22 @@ button {
   cursor: pointer;
 }
 
+.execution-correction {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 8px 0 0;
+  padding: 9px 12px;
+  border: 1px solid rgba(240, 180, 41, .35);
+  border-radius: 6px;
+  background: rgba(240, 180, 41, .07);
+  color: #cdd2da;
+  font-size: 12px;
+}
+
+.execution-correction strong { color: #f0b429; }
+.execution-correction small { grid-column: 2; color: #9299a5; }
+
 .isolar-screen {
   position: relative;
   width: 100vw;
@@ -141,7 +157,7 @@ button {
   z-index: 2;
   height: calc(100vh - 50px);
   display: grid;
-  grid-template-columns: clamp(300px, 32vw, 480px) minmax(0, 1fr) clamp(220px, 12.5vw, 280px);
+  grid-template-columns: clamp(300px, 22.5vw, 360px) minmax(0, 1fr) clamp(300px, 22.5vw, 360px);
 
   /* 整体布局调节 */
   --overview-padding-top: 18px;
@@ -222,6 +238,10 @@ button {
 
 .plant-score {
   flex: 0 0 auto;
+  min-height: var(--overview-status-panel-height);
+}
+
+.load-pv-panel {
   min-height: var(--overview-status-panel-height);
 }
 
@@ -409,6 +429,28 @@ button {
 .revenue-chart-card h2 { margin-bottom: var(--revenue-title-margin-bottom); }
 .tariff-chart-card h2 { margin-bottom: var(--tariff-title-margin-bottom); }
 .energy-chart-card h2 { margin-bottom: var(--energy-title-margin-bottom); }
+
+.grid-power-chart-card .block-heading { transform: translateY(-5px); }
+.grid-power-chart-card .grid-power-unit { left: auto; right: 15px; top: -10px; }
+
+.energy-chart-card .block-heading,
+.revenue-chart-card .block-heading {
+  align-items: flex-start;
+  margin-bottom: 30px;
+}
+
+.energy-chart-card .block-heading > h2,
+.revenue-chart-card .block-heading > h2 {
+  margin-bottom: 0;
+}
+
+.energy-chart-card .energy-axis-unit-left { left: 15px; top: 0; }
+.energy-chart-card { --energy-axis-unit-right-offset: 22px; }
+.energy-chart-card .energy-axis-unit-right {
+  left: auto !important;
+  right: var(--energy-axis-unit-right-offset);
+  top: 0;
+}
 
 .date-pill {
   display: flex;
@@ -678,22 +720,6 @@ button {
   bottom: 0;
 }
 
-.soc-label {
-  position: absolute;
-  z-index: 4;
-  left: 64%;
-  top: 63%;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 750;
-  transform: rotate(22deg);
-  text-shadow: 0 2px 8px rgba(0, 0, 0, .72);
-}
-
-.soc-label b {
-  color: #1ed176;
-}
-
 .score-title h2 {
   margin-bottom: 0;
 }
@@ -836,7 +862,7 @@ button {
   }
 
   .overview-layout {
-    grid-template-columns: clamp(280px, 32vw, 435px) minmax(0, 1fr) clamp(200px, 12.5vw, 240px);
+    grid-template-columns: clamp(280px, 30vw, 340px) minmax(0, 1fr) clamp(280px, 30vw, 340px);
     gap: 26px;
     padding-inline: 22px;
   }
@@ -956,7 +982,7 @@ button {
   z-index: 2;
   height: calc(100vh - 50px);
   display: grid;
-  grid-template-rows: auto minmax(0, 1.56fr) minmax(0, .86fr);
+  grid-template-rows: minmax(0, 1.8fr) minmax(0, .7fr);
   gap: 14px;
   padding: 12px 26px 68px;
 }
@@ -978,7 +1004,7 @@ button {
 .energy-top {
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 65fr) minmax(0, 35fr);
+  grid-template-columns: minmax(0, 60fr) minmax(0, 40fr);
   gap: 18px;
 }
 
@@ -987,15 +1013,6 @@ button {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 18px;
-}
-
-.energy-day-toolbar {
-  min-height: 36px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 4px 0;
 }
 
 .energy-date-controls {
@@ -1033,34 +1050,6 @@ button {
   color-scheme: dark;
 }
 
-.energy-source-strip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  min-width: 0;
-  color: #8b9099;
-  font-size: 12px;
-}
-
-.energy-source-strip strong {
-  color: #fff;
-  font-size: 13px;
-}
-
-.energy-source-strip em {
-  display: inline-flex;
-  align-items: center;
-  min-height: 22px;
-  padding: 0 8px;
-  border: 1px solid rgba(100, 255, 242, .18);
-  border-radius: 999px;
-  background: rgba(100, 255, 242, .08);
-  color: #a9fff8;
-  font-style: normal;
-  white-space: nowrap;
-}
-
 .energy-error {
   position: absolute;
   left: 26px;
@@ -1088,7 +1077,7 @@ button {
 
 .energy-panel-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   margin-bottom: 8px;
 }
@@ -1128,6 +1117,11 @@ button {
 }
 
 .energy-chart-soc {
+  border-top: 1px solid rgba(255, 255, 255, .06);
+  padding-top: 6px;
+}
+
+.energy-chart-grid {
   border-top: 1px solid rgba(255, 255, 255, .06);
   padding-top: 6px;
 }
@@ -1282,6 +1276,33 @@ button {
   font-weight: 450;
 }
 
+.pv-share-ring-value {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: #fff;
+  text-align: center;
+  pointer-events: none;
+}
+
+.pv-share-ring-value strong {
+  max-width: 90px;
+  font-size: 12px;
+  line-height: 1.25;
+  font-weight: 650;
+}
+
+.pv-share-ring-value small {
+  color: #aeb4be;
+  font-size: 17px;
+  line-height: 1;
+  font-weight: 720;
+}
+
 .benefit-grid {
   flex: 1 1 0;
   min-height: 0;
@@ -1335,10 +1356,6 @@ button {
 
   .energy-panel {
     padding: 10px 14px;
-  }
-
-  .energy-day-toolbar {
-    min-height: 30px;
   }
 
   .energy-date-controls button,
@@ -1504,6 +1521,192 @@ button {
   border-radius: 1px;
 }
 
+.curve-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.curve-head .forecast-stats {
+  margin-left: auto;
+}
+
+.tariff-conversion {
+  color: #8b9099;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.strategy-point-explanation {
+  min-height: 148px;
+  margin-top: 7px;
+  border-top: 1px solid rgba(255, 255, 255, .06);
+  padding-top: 7px;
+  color: #cdd2da;
+  font-size: 12px;
+}
+
+.strategy-point-explanation.is-loading,
+.strategy-point-explanation.is-empty,
+.strategy-point-explanation.is-error {
+  display: flex;
+  min-height: 64px;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #9299a5;
+}
+
+.strategy-point-explanation.is-error { color: #f0b429; }
+
+.strategy-point-explanation.is-error button {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(240, 180, 41, .45);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+}
+
+.strategy-point-headline {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  color: #aeb5c0;
+}
+
+.strategy-point-headline strong { color: #f4f6f8; }
+
+.strategy-point-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-top: 7px;
+}
+
+.strategy-point-column {
+  min-width: 0;
+}
+
+.strategy-point-column + .strategy-point-column {
+  border-left: 1px solid rgba(255, 255, 255, .06);
+  padding-left: 12px;
+}
+
+.strategy-point-column h3 {
+  margin: 0 0 4px;
+  color: #f0b429;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.strategy-point-values {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
+  color: #9299a5;
+}
+
+.strategy-point-values b {
+  display: block;
+  margin-top: 2px;
+  color: #e4e8ed;
+  font-weight: 500;
+}
+
+.strategy-point-execution-summary {
+  display: grid;
+  gap: 3px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, .06);
+  color: #aeb5c0;
+}
+
+.strategy-point-execution-summary strong { color: #8fd3a8; }
+.strategy-point-execution-summary.is-adjusted strong { color: #f0b429; }
+
+.strategy-point-execution-details {
+  margin-top: 8px;
+  color: #9299a5;
+}
+
+.strategy-point-execution-details summary {
+  width: fit-content;
+  cursor: pointer;
+  color: #aeb5c0;
+  font-size: 11px;
+}
+
+.strategy-point-execution-details summary::marker { color: #f0b429; }
+
+.strategy-point-details-values {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
+  margin-top: 7px;
+}
+
+.strategy-point-details-values b {
+  display: block;
+  margin-top: 2px;
+  color: #e4e8ed;
+  font-weight: 500;
+}
+
+.strategy-point-layers {
+  display: grid;
+  gap: 3px;
+  margin-top: 7px;
+  color: #858d99;
+  font-size: 11px;
+}
+
+.strategy-point-layers b { color: #c7cdd5; font-weight: 500; }
+
+.strategy-point-reasons {
+  margin-top: 7px;
+  color: #aeb5c0;
+}
+
+.strategy-point-primary-reason {
+  display: grid;
+  gap: 2px;
+}
+
+.strategy-point-primary-reason strong { color: #d9dee5; }
+
+.strategy-point-secondary-reasons {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+  color: #858d99;
+  font-size: 11px;
+}
+
+.strategy-point-unavailable {
+  min-height: 86px;
+  display: flex;
+  align-items: center;
+  color: #9299a5;
+}
+
+@media (max-width: 900px) {
+  .strategy-point-columns { grid-template-columns: minmax(0, 1fr); }
+  .strategy-point-column + .strategy-point-column {
+    border-left: 0;
+    border-top: 1px solid rgba(255, 255, 255, .06);
+    padding-top: 10px;
+    padding-left: 0;
+  }
+  .strategy-point-values { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .strategy-point-details-values { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 .radio-list {
   flex: 1 1 0;
   min-height: 0;
@@ -1596,6 +1799,96 @@ button {
 .basis-list span {
   color: #b4bbc5;
   text-align: right;
+}
+
+.strategy-config-form {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 7px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.config-section-title {
+  margin: 2px 0 0;
+  color: #64fff2;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.device-parameters-form {
+  gap: 5px;
+}
+
+.device-parameters-form .config-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 6px;
+}
+
+.device-parameters-form .config-input input {
+  width: 64px;
+}
+
+.config-input {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: #b4bbc5;
+  font-size: 10px;
+}
+
+.config-input span {
+  min-width: 0;
+}
+
+.config-input small {
+  margin-left: 3px;
+  color: #777f8d;
+  font-size: 9px;
+}
+
+.config-input input {
+  width: 76px;
+  min-width: 0;
+  border: 1px solid rgba(255, 255, 255, .12);
+  border-radius: 3px;
+  padding: 3px 5px;
+  color: #edf2f7;
+  background: rgba(5, 11, 24, .5);
+  font: inherit;
+}
+
+.config-input input:disabled {
+  opacity: .42;
+}
+
+.config-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #c7cbd4;
+  font-size: 11px;
+}
+
+.config-toggle input {
+  accent-color: #4a83ff;
+}
+
+.config-fixed-note {
+  margin: 0;
+  color: #89919e;
+  font-size: 10px;
+  line-height: 1.35;
 }
 
 .limits {
@@ -1729,4 +2022,73 @@ button {
   margin-left: 6px;
   color: #5f6672;
   font-size: 10px;
+}
+
+/* ------------------------------------------------------------------ */
+/* 策略配置 / 设备参数卡片：可读性与校验状态 */
+/* ------------------------------------------------------------------ */
+
+/* 隐藏数字输入框的原生增减箭头 */
+.config-input input[type="number"]::-webkit-outer-spin-button,
+.config-input input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.config-input input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* 校验失败的输入框 */
+.config-input.invalid input {
+  border-color: rgba(255, 110, 96, .75);
+  background: rgba(255, 110, 96, .08);
+}
+
+/* 策略配置 / 设备参数卡片：统一字号、64px 等宽右对齐输入框、紧凑间距、隐藏细微滚动条（仍可滚动防极端小屏裁切） */
+.strategy-config-form {
+  gap: 4px;
+  padding-right: 0;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.strategy-config-form::-webkit-scrollbar {
+  display: none;
+}
+
+.strategy-config-form .config-input {
+  font-size: 12px;
+}
+
+.strategy-config-form .config-input small {
+  font-size: 10px;
+}
+
+.strategy-config-form .config-input input {
+  width: 64px;
+  padding: 3px 5px;
+  text-align: right;
+  font-size: 12px;
+}
+
+.strategy-config-form .config-toggle {
+  font-size: 12px;
+}
+
+.strategy-config-form .config-fixed-note {
+  font-size: 11px;
+}
+
+/* 次级按钮：低频高影响的保存操作 */
+.apply-button.secondary {
+  border: 1px solid rgba(74, 131, 255, .55);
+  background: transparent;
+  color: #9db8ff;
+}
+
+.apply-button.secondary:disabled {
+  border-color: rgba(255, 255, 255, .12);
+  color: #8b9099;
 }

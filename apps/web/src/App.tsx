@@ -10,24 +10,23 @@ import {
 import chintLogo from "./assets/chint-logo-transparent.png";
 import equipmentScene from "./assets/isolar-equipment.png";
 import { useDashboard } from "./hooks/useDashboard";
-import type { DashboardData } from "./api/types";
+import type { DashboardData, EnergyDayTimelinePoint, EnergyStatistics, EnergyStatisticsPeriod } from "./api/types";
 import { EnergyPage } from "./pages/EnergyPage";
 import { StrategyPage } from "./pages/StrategyPage";
+import { makeDispatchRealtimeChartOption, makeLoadPvChartOption } from "./powerChart";
 import {
   aggregateBenefitTrend,
-  branchToPathId,
   chartColors,
   dashboardTabs,
-  dynamicTariffToAreaSeries,
+  flowAnimationForBranch,
   flowDeviceLabels,
   flowPaths,
   formatKwh,
   formatKw,
   getDashboardTab,
-  isBranchActive,
   overviewStatisticTabs,
-  realtimePowerResolutionLabel,
   storageSignedPower,
+  integerTooltipValue,
   timeLabelOf,
   type DashboardTabId,
   type OverviewStatisticMode
@@ -38,6 +37,8 @@ const splitLineStyle = { lineStyle: { color: "rgba(255,255,255,.08)", type: "das
 const axisLineStyle = { lineStyle: { color: "rgba(255,255,255,.15)" } };
 
 const EmptyHint = ({ text }: { text: string }) => <div className="empty-hint">{text}</div>;
+
+export const energyAxisUnits = { left: "MWh", right: "kWh" } as const;
 
 export const plantScoreDimensionLabels = [
   "使用行为得分",
@@ -129,18 +130,18 @@ export const App = () => {
 const Overview = ({ data }: { data: DashboardData }) => {
   const [revenueMode, setRevenueMode] = useState<OverviewStatisticMode>("月");
   const [energyMode, setEnergyMode] = useState<OverviewStatisticMode>("月");
+  const energyStatistics = energyStatisticsForMode(data, energyMode);
 
   return (
     <section className="overview-layout">
       <aside className="left-column">
         <AssetStatusPanel data={data} />
         <section className="panel-block chart-block overview-chart overview-chart-top power-chart-card">
-          <div className="block-heading"><h2>功率曲线</h2><span className="chart-note">{realtimePowerResolutionLabel}</span></div>
+          <div className="block-heading"><h2>调度计划</h2></div>
           <div className="chart-fill">
-            <span className="chart-unit">kW</span>
-            {data.display.series.length === 0
-              ? <EmptyHint text="仿真日暂无实测数据" />
-              : <ReactECharts option={makePowerOption(data)} style={{ height: "100%", width: "100%" }} />}
+            {!data.strategyDay
+              ? <EmptyHint text="调度计划当日暂无数据" />
+              : <ReactECharts option={makeDispatchRealtimeChartOption(data.strategyDay)} style={{ height: "100%", width: "100%" }} />}
           </div>
         </section>
         <section className="panel-block chart-block overview-chart overview-chart-bottom revenue-chart-card">
@@ -160,13 +161,16 @@ const Overview = ({ data }: { data: DashboardData }) => {
       </section>
 
       <aside className="right-column">
-        <PlantScorePanel data={data} />
-        <TariffPanel data={data} />
+        <LoadPvPanel data={data} />
+        <GridPowerPanel data={data} />
         <section className="panel-block chart-block overview-chart overview-chart-bottom energy-chart-card">
           <div className="block-heading"><h2>电量统计</h2><StatisticTabs active={energyMode} onChange={setEnergyMode} /></div>
           <div className="chart-fill">
-            <span className="chart-unit">kWh</span>
-            <ReactECharts option={makeEnergyOption(data, energyMode)} style={{ height: "100%", width: "100%" }} />
+            <span className="chart-unit energy-axis-unit energy-axis-unit-left">{energyAxisUnits.left}</span>
+            <span className="chart-unit energy-axis-unit energy-axis-unit-right">{energyAxisUnits.right}</span>
+            {energyStatistics.length > 0
+              ? <ReactECharts option={makeEnergyOption(energyStatistics, energyMode)} style={{ height: "100%", width: "100%" }} />
+              : <EmptyHint text="暂无周期电量数据" />}
           </div>
         </section>
       </aside>
@@ -174,11 +178,16 @@ const Overview = ({ data }: { data: DashboardData }) => {
   );
 };
 
-const PlantScorePanel = (_props: { data: DashboardData }) => {
+const LoadPvPanel = ({ data }: { data: DashboardData }) => {
+  const timeline = overviewPowerTimeline(data);
   return (
-    <section className="panel-block plant-score">
-      <div className="score-title"><h2>电站评分</h2></div>
-      <ReactECharts option={makeScoreRadarOption([...fixedPlantScoreDimensions])} style={{ height: "var(--radar-chart-height)", width: "100%" }} />
+    <section className="panel-block chart-block load-pv-panel">
+      <div className="block-heading"><h2>负荷 / 光伏</h2></div>
+      <div className="chart-fill">
+        {timeline.length === 0
+          ? <EmptyHint text="仿真日暂无负荷和光伏数据" />
+          : <ReactECharts option={makeLoadPvChartOption(timeline)} style={{ height: "100%", width: "100%" }} />}
+      </div>
     </section>
   );
 };
@@ -239,7 +248,28 @@ const KpiRibbon = ({ data }: { data: DashboardData }) => {
   );
 };
 
-const FlowScene = ({ data }: { data: DashboardData }) => {
+type FlowParticleProps = {
+  animation: NonNullable<ReturnType<typeof flowAnimationForBranch>>;
+  branchId: string;
+  index: number;
+};
+
+export const FlowParticle = ({ animation, branchId, index }: FlowParticleProps) => (
+  <circle className="flow-particle" r="3.2">
+    <animateMotion
+      begin={`-${(index * animation.durationSeconds / animation.particleCount).toFixed(2)}s`}
+      calcMode="linear"
+      dur={`${animation.durationSeconds}s`}
+      keyPoints={animation.reverse ? "1;0" : "0;1"}
+      keyTimes="0;1"
+      path={animation.path}
+      repeatCount="indefinite"
+      data-branch-id={branchId}
+    />
+  </circle>
+);
+
+export const FlowScene = ({ data }: { data: DashboardData }) => {
   const branchOf = (id: string) => data.flow.branches.find((branch) => branch.id === id);
   const powerOf = (id: string) => branchOf(id)?.power_kw ?? 0;
   const devicePower: Record<string, number> = {
@@ -248,6 +278,10 @@ const FlowScene = ({ data }: { data: DashboardData }) => {
     pv: powerOf("pv_to_bus"),
     storage: storageSignedPower(branchOf("storage_to_bus"))
   };
+  const flowAnimations = data.flow.branches
+    .map((branch) => ({ branch, animation: flowAnimationForBranch(branch) }))
+    .filter((item): item is { branch: typeof data.flow.branches[number]; animation: NonNullable<ReturnType<typeof flowAnimationForBranch>> } => item.animation !== null);
+  const activePathIds = new Set(flowAnimations.map((item) => item.animation.pathId));
 
   return (
     <div className="flow-scene">
@@ -259,40 +293,38 @@ const FlowScene = ({ data }: { data: DashboardData }) => {
       ))}
       <svg className="flow-lines" viewBox="0 0 720 430" preserveAspectRatio="none" role="img" aria-label="园区能量流动图">
         {flowPaths.map((path) => {
-          const branch = data.flow.branches.find((b) => branchToPathId[b.id] === path.id);
-          const active = branch ? isBranchActive(branch.power_kw) : false;
+          const active = activePathIds.has(path.id);
           return (
             <g className={`flow-path ${active ? "active" : "inactive"}`} data-flow-id={path.id} key={path.id}>
               <path className="flow-guide" d={path.d} />
-              {active && (
-                <>
-                  <path className="flow-energy" d={path.d} />
-                  <circle className="flow-particle" r="3.2">
-                    <animateMotion dur="2.4s" path={path.d} repeatCount="indefinite" />
-                  </circle>
-                </>
-              )}
             </g>
           );
         })}
+        {flowAnimations.flatMap(({ branch, animation }) =>
+          Array.from({ length: animation.particleCount }, (_, index) => (
+            <FlowParticle animation={animation} branchId={branch.id} index={index} key={`${branch.id}-${index}`} />
+          ))
+        )}
         <g className="flow-junctions" aria-hidden="true">
           <circle cx="318" cy="185" r="4" />
           <circle cx="383" cy="207" r="4" />
         </g>
       </svg>
       <img className="equipment-scene" src={equipmentScene} alt="" aria-hidden="true" />
-      <span className="soc-label">SOC <b>{data.overview.soc_percent.toLocaleString("zh-CN", { maximumFractionDigits: 1 })}%</b></span>
     </div>
   );
 };
 
-const TariffPanel = ({ data }: { data: DashboardData }) => {
+const GridPowerPanel = ({ data }: { data: DashboardData }) => {
+  const timeline = overviewPowerTimeline(data);
   return (
-    <section className="panel-block chart-block overview-chart overview-chart-top tariff-area-card tariff-chart-card">
-        <div className="block-heading"><h2>动态电价</h2></div>
+    <section className="panel-block chart-block overview-chart overview-chart-top grid-power-chart-card">
+      <div className="block-heading"><h2>电网功率</h2></div>
       <div className="chart-fill">
-        <span className="chart-unit">元/kWh</span>
-        <ReactECharts option={makeTariffAreaOption(data)} style={{ height: "100%", width: "100%" }} />
+        <span className="chart-unit grid-power-unit">kW</span>
+        {timeline.length === 0
+          ? <EmptyHint text="仿真日暂无电网数据" />
+          : <ReactECharts option={makeGridPowerChartOption(timeline)} style={{ height: "100%", width: "100%" }} />}
       </div>
     </section>
   );
@@ -314,33 +346,11 @@ const StatisticTabs = ({
   </div>
 );
 
-const makePowerOption = (data: DashboardData) => {
-  const series = data.display.series;
-  return {
-    backgroundColor: "transparent",
-    color: [chartColors.pv, chartColors.storage, chartColors.grid, chartColors.load],
-    tooltip: { trigger: "axis" },
-    legend: { bottom: 0, itemWidth: 8, itemHeight: 8, itemGap: 12, textStyle: { color: "#a8adb8", fontSize: 10 }, data: ["发电", "储能", "电网", "负载"] },
-    grid: { top: 12, left: 44, right: 8, bottom: 34 },
-    xAxis: {
-      type: "category",
-      data: series.map((point) => timeLabelOf(point.ts)),
-      axisLabel: { ...axisLabelStyle, interval: 15 },
-      axisLine: axisLineStyle,
-      splitLine: { show: false }
-    },
-    yAxis: { type: "value", axisLabel: axisLabelStyle, splitLine: splitLineStyle },
-    series: [
-      { name: "发电", type: "line", showSymbol: false, lineStyle: { width: 1.6 }, areaStyle: { color: "rgba(165,107,232,.18)" }, data: series.map((p) => p.pv_kw) },
-      { name: "储能", type: "line", showSymbol: false, lineStyle: { width: 1.4 }, data: series.map((p) => p.storage_power_kw) },
-      { name: "电网", type: "line", showSymbol: false, lineStyle: { width: 1.2 }, data: series.map((p) => p.grid_import_kw) },
-      { name: "负载", type: "line", showSymbol: false, lineStyle: { width: 1.2 }, data: series.map((p) => p.load_kw) }
-    ]
-  };
-};
+const overviewPowerTimeline = (data: DashboardData): EnergyDayTimelinePoint[] =>
+  data.energyDay?.timeline ?? data.display.series.map((point) => ({ ...point, source: "ACTUAL_EXECUTION" as const }));
 
 const makeRevenueOption = (data: DashboardData, mode: OverviewStatisticMode) => {
-  const points = aggregateBenefitTrend(data.benefits.items, mode);
+  const points = aggregateBenefitTrend(data.benefits.items, mode).slice(-overviewStatisticWindow[mode]);
   return {
     backgroundColor: "transparent",
     tooltip: { trigger: "axis" },
@@ -358,49 +368,111 @@ const makeRevenueOption = (data: DashboardData, mode: OverviewStatisticMode) => 
   };
 };
 
-const makeTariffAreaOption = (data: DashboardData) => {
-  const series = dynamicTariffToAreaSeries(data.dynamicTariff);
+export const makeGridPowerChartOption = (timeline: EnergyDayTimelinePoint[]) => {
   return {
     backgroundColor: "transparent",
-    tooltip: { trigger: "axis" },
+    tooltip: { trigger: "axis", valueFormatter: integerTooltipValue },
     grid: { top: 10, left: 52, right: 12, bottom: 34 },
     xAxis: {
       type: "category",
-      data: series.map((point) => point.time),
+      data: timeline.map((point) => timeLabelOf(point.ts)),
       axisLabel: { ...axisLabelStyle, interval: 15 },
       axisLine: axisLineStyle,
       splitLine: { show: false }
     },
-    yAxis: { type: "value", axisLabel: axisLabelStyle, splitLine: splitLineStyle },
-    series: [{
-      name: "节点电价",
-      type: "line",
-      showSymbol: false,
-      smooth: true,
-      lineStyle: { width: 1.8, color: chartColors.price },
-      areaStyle: { color: "rgba(240, 180, 41, .26)" },
-      data: series.map((point) => +point.price.toFixed(4))
-    }]
+    yAxis: { type: "value", name: "kW", nameTextStyle: axisLabelStyle, axisLabel: axisLabelStyle, splitLine: splitLineStyle },
+    legend: { top: 10, right: 10, itemWidth: 9, itemHeight: 3, itemGap: 10, textStyle: { color: "#a8adb8", fontSize: 9 } },
+    series: [
+      {
+        name: "购电功率",
+        type: "line",
+        showSymbol: false,
+        lineStyle: { width: 1.8, color: chartColors.grid },
+        data: timeline.map((point) => point.grid_import_kw)
+      }
+    ]
   };
 };
 
-const makeEnergyOption = (data: DashboardData, mode: OverviewStatisticMode) => {
-  const energy = data.display.energy;
-  const items = [
-    { name: "发电量", value: energy.pv_generation_kwh, color: chartColors.pv },
-    { name: "充电量", value: energy.storage_charge_kwh, color: chartColors.storage },
-    { name: "放电量", value: energy.storage_discharge_kwh, color: "#5ff2e8" },
-    { name: "负载用电量", value: energy.load_kwh, color: chartColors.load },
-    { name: "购电量", value: energy.grid_import_kwh, color: chartColors.grid },
-    { name: "馈电量", value: energy.grid_export_kwh, color: "#c9e265" }
-  ];
+const energyStatisticsPeriod: Record<OverviewStatisticMode, EnergyStatisticsPeriod> = {
+  日: "day",
+  月: "month",
+  季度: "quarter"
+};
+
+export const overviewStatisticWindow: Record<OverviewStatisticMode, number> = {
+  日: 15,
+  月: 3,
+  季度: 4
+};
+
+const energyStatisticsForMode = (data: DashboardData, mode: OverviewStatisticMode): EnergyStatistics[] =>
+  data.energyStatisticsHistory[energyStatisticsPeriod[mode]];
+
+const periodLabelOf = (statistics: EnergyStatistics, mode: OverviewStatisticMode): string => {
+  if (mode === "日") return statistics.period_start.slice(0, 10);
+  if (mode === "月") return statistics.period_start.slice(0, 7);
+  const month = Number(statistics.period_start.slice(5, 7));
+  return `${statistics.period_start.slice(0, 4)} Q${Math.floor((month - 1) / 3) + 1}`;
+};
+
+export const makeEnergyOption = (statistics: EnergyStatistics[], mode: OverviewStatisticMode) => {
+  const periodLabels = statistics.map((item) => periodLabelOf(item, mode));
   return {
     backgroundColor: "transparent",
     tooltip: { trigger: "axis", valueFormatter: (value: number) => formatKwh(value) },
-    grid: { top: 18, left: 44, right: 8, bottom: 44 },
-    legend: { bottom: 0, left: 0, right: 0, itemGap: 5, textStyle: { color: "#a8adb8", fontSize: 8 }, itemWidth: 7, itemHeight: 7 },
-    xAxis: { type: "category", data: items.map((item) => item.name), axisLabel: { show: false }, axisLine: axisLineStyle },
-    yAxis: { type: "value", axisLabel: axisLabelStyle, splitLine: splitLineStyle },
-    series: [{ name: `${mode}电量`, type: "bar", barWidth: 14, data: items.map((item) => ({ value: +item.value.toFixed(2), name: item.name, itemStyle: { color: item.color } })) }]
+    grid: { top: 16, left: 50, right: 52, bottom: 34 },
+    legend: {
+      top: -4,
+      left: "center",
+      itemGap: 8,
+      textStyle: { color: "#a8adb8", fontSize: 8 },
+      itemWidth: 7,
+      itemHeight: 7,
+      data: ["购电量", "上网电量"]
+    },
+    xAxis: {
+      type: "category",
+      data: periodLabels,
+      axisLabel: axisLabelStyle,
+      axisLine: axisLineStyle,
+      splitLine: { show: false }
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "",
+        axisLabel: { ...axisLabelStyle, formatter: (value: number) => value.toLocaleString("en-US") },
+        splitLine: splitLineStyle
+      },
+      {
+        type: "value",
+        name: "",
+        axisLabel: { ...axisLabelStyle, formatter: (value: number) => value.toLocaleString("en-US") },
+        splitLine: { show: false }
+      }
+    ],
+    series: [
+      {
+        name: "购电量",
+        type: "bar",
+        yAxisIndex: 0,
+        barWidth: 18,
+        data: statistics.map((item) => ({
+          value: +(item.energy.grid_import_kwh / 1000).toFixed(3),
+          itemStyle: { color: chartColors.grid }
+        }))
+      },
+      {
+        name: "上网电量",
+        type: "bar",
+        yAxisIndex: 1,
+        barWidth: 18,
+        data: statistics.map((item) => ({
+          value: +item.energy.grid_export_kwh.toFixed(2),
+          itemStyle: { color: "#c9e265" }
+        }))
+      }
+    ]
   };
 };

@@ -1,4 +1,4 @@
-"""Run Stage-1 deterministic acceptance scenarios and write a JSON report."""
+"""Run Stage-1 deterministic acceptance and write a JSON report."""
 
 from __future__ import annotations
 
@@ -6,27 +6,26 @@ import argparse
 import json
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from energy_api.db.models import Base
 from energy_api.db.session import dispose_engine, get_engine, session_scope
+from energy_api.deps import get_clock
 from energy_api.main import create_app
+from energy_api.repositories import TelemetryRepository
 from energy_api.seed import seed_default_park
+from energy_api.services.dashboard_snapshot_builder import rebuild_dashboard_snapshots
 from energy_core.settings import get_settings
+from energy_simulator import default_scenario, generate_scenario_telemetry
 
-DEFAULT_SCENARIOS: tuple[tuple[str, int], ...] = (
-    ("scn_S01", 7),
-    ("scn_S02", 1),
-    ("scn_S03", 1),
-    ("scn_S04", 1),
-    ("scn_S05", 1),
-    ("scn_S06", 1),
-)
+DEFAULT_RUN_DAYS = 7
+HISTORY_DAYS = 15
 
 
 class DailyAcceptanceResult(BaseModel):
@@ -40,16 +39,9 @@ class DailyAcceptanceResult(BaseModel):
     passed: bool = True
 
 
-class ScenarioAcceptanceResult(BaseModel):
-    scenario_id: str
+class AcceptanceReport(BaseModel):
     run_days: int
     days: list[DailyAcceptanceResult]
-    errors: list[str] = Field(default_factory=list)
-    passed: bool = True
-
-
-class AcceptanceReport(BaseModel):
-    scenarios: list[ScenarioAcceptanceResult]
     passed: bool = True
 
 
@@ -68,24 +60,60 @@ def evaluate_daily_result(day: DailyAcceptanceResult) -> list[str]:
     return errors
 
 
-def evaluate_scenario(scenario: ScenarioAcceptanceResult) -> ScenarioAcceptanceResult:
-    days: list[DailyAcceptanceResult] = []
-    errors: list[str] = []
-    for day in scenario.days:
-        day_errors = evaluate_daily_result(day)
-        days.append(day.model_copy(update={"errors": day_errors, "passed": not day_errors}))
-        errors.extend(f"{day.day}: {error}" for error in day_errors)
-    return scenario.model_copy(update={"days": days, "errors": errors, "passed": not errors})
-
-
 def evaluate_report(report: AcceptanceReport) -> AcceptanceReport:
-    scenarios = [evaluate_scenario(scenario) for scenario in report.scenarios]
-    return report.model_copy(
-        update={
-            "scenarios": scenarios,
-            "passed": all(scenario.passed for scenario in scenarios),
-        }
+    days = [
+        day.model_copy(update={"errors": errors, "passed": not errors})
+        for day in report.days
+        for errors in [evaluate_daily_result(day)]
+    ]
+    return report.model_copy(update={"days": days, "passed": all(day.passed for day in days)})
+
+
+def _seed_telemetry(session: Session, park_id: str, start_date: date, run_days: int) -> None:
+    """预置覆盖历史回看与全部计划日的遥测。"""
+    batch = generate_scenario_telemetry(
+        default_scenario(),
+        start_date - timedelta(days=HISTORY_DAYS),
+        days=HISTORY_DAYS + run_days,
     )
+    TelemetryRepository(session).upsert_many(batch.points)
+    rebuild_dashboard_snapshots(
+        session,
+        park_id=park_id,
+        start_date=start_date - timedelta(days=HISTORY_DAYS),
+        end_date=start_date + timedelta(days=run_days - 1),
+        as_of=get_clock().now(),
+    )
+
+
+def _run_workflow(
+    client: TestClient,
+    *,
+    park_id: str,
+    start_date: date,
+    run_days: int,
+) -> list[DailyAcceptanceResult]:
+    response = client.post(
+        "/api/v1/workflows/day-ahead:run",
+        json={
+            "park_id": park_id,
+            "plan_date": start_date.isoformat(),
+            "run_days": run_days,
+        },
+    )
+    response.raise_for_status()
+    data = response.json()["data"]
+    return [
+        DailyAcceptanceResult(
+            day=item["plan_date"],
+            plan_id=item["plan_id"],
+            plan_status=item["plan_status"],
+            point_count=item["point_count"],
+            execution_point_count=item["execution_point_count"],
+            net_benefit_yuan=item["net_benefit_yuan"],
+        )
+        for item in data["days"]
+    ]
 
 
 def run_acceptance(
@@ -93,6 +121,7 @@ def run_acceptance(
     database_url: str,
     start_date: date,
     park_id: str,
+    run_days: int,
 ) -> AcceptanceReport:
     os.environ["ENERGY_DATABASE_URL"] = database_url
     get_settings.cache_clear()
@@ -101,63 +130,24 @@ def run_acceptance(
         Base.metadata.create_all(get_engine())
         with session_scope() as session:
             seed_default_park(session)
-
-        scenarios = [
-            _run_scenario(
-                client,
-                park_id=park_id,
-                scenario_id=scenario_id,
-                start_date=start_date,
-                days=days,
-            )
-            for scenario_id, days in DEFAULT_SCENARIOS
-        ]
+            _seed_telemetry(session, park_id, start_date, run_days)
+        days = _run_workflow(
+            client,
+            park_id=park_id,
+            start_date=start_date,
+            run_days=run_days,
+        )
     dispose_engine()
     get_settings.cache_clear()
-    return evaluate_report(AcceptanceReport(scenarios=scenarios))
-
-
-def _run_scenario(
-    client: TestClient,
-    *,
-    park_id: str,
-    scenario_id: str,
-    start_date: date,
-    days: int,
-) -> ScenarioAcceptanceResult:
-    response = client.post(
-        "/api/v1/workflows/day-ahead:run",
-        json={
-            "park_id": park_id,
-            "scenario_id": scenario_id,
-            "plan_date": start_date.isoformat(),
-            "run_days": days,
-        },
-    )
-    response.raise_for_status()
-    data = response.json()["data"]
-    return ScenarioAcceptanceResult(
-        scenario_id=scenario_id,
-        run_days=days,
-        days=[
-            DailyAcceptanceResult(
-                day=item["plan_date"],
-                plan_id=item["plan_id"],
-                plan_status=item["plan_status"],
-                point_count=item["point_count"],
-                execution_point_count=item["execution_point_count"],
-                net_benefit_yuan=item["net_benefit_yuan"],
-            )
-            for item in data["days"]
-        ],
-    )
+    return evaluate_report(AcceptanceReport(run_days=run_days, days=days))
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run Stage-1 acceptance scenarios.")
+    parser = argparse.ArgumentParser(description="Run Stage-1 acceptance.")
     parser.add_argument("--database-url", default=None)
     parser.add_argument("--start-date", default="2026-08-05")
     parser.add_argument("--park-id", default="park_demo_001")
+    parser.add_argument("--run-days", type=int, default=DEFAULT_RUN_DAYS)
     parser.add_argument("--output", default=".tmp/stage1_acceptance.json")
     return parser.parse_args()
 
@@ -172,6 +162,7 @@ def main() -> int:
             database_url=database_url,
             start_date=date.fromisoformat(args.start_date),
             park_id=args.park_id,
+            run_days=args.run_days,
         )
     output.write_text(
         json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2),

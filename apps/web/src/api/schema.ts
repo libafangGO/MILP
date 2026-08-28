@@ -618,6 +618,16 @@ export interface components {
             gross_benefit_yuan: number;
             /** Degradation Cost Yuan */
             degradation_cost_yuan: number;
+            /** Charge Start Count */
+            charge_start_count: number;
+            /** Discharge Start Count */
+            discharge_start_count: number;
+            /** Charge Start Cost Yuan */
+            charge_start_cost_yuan: number;
+            /** Discharge Start Cost Yuan */
+            discharge_start_cost_yuan: number;
+            /** Storage Start Cost Yuan */
+            storage_start_cost_yuan: number;
             /** Net Benefit Yuan */
             net_benefit_yuan: number;
             /** Throughput Kwh */
@@ -646,6 +656,16 @@ export interface components {
             gross_benefit_yuan: number;
             /** Degradation Cost Yuan */
             degradation_cost_yuan: number;
+            /** Charge Start Count */
+            charge_start_count: number;
+            /** Discharge Start Count */
+            discharge_start_count: number;
+            /** Charge Start Cost Yuan */
+            charge_start_cost_yuan: number;
+            /** Discharge Start Cost Yuan */
+            discharge_start_cost_yuan: number;
+            /** Storage Start Cost Yuan */
+            storage_start_cost_yuan: number;
             /** Net Benefit Yuan */
             net_benefit_yuan: number;
             /** Throughput Kwh */
@@ -784,7 +804,7 @@ export interface components {
             objective_profile: components["schemas"]["ObjectiveProfile"];
             /**
              * Parameter Version
-             * @default opt-param-v1
+             * @default opt-param-v3
              */
             parameter_version: string;
             /** Initial Soc Percent */
@@ -793,7 +813,7 @@ export interface components {
             terminal_soc_policy: components["schemas"]["TerminalSocPolicy"];
             /**
              * Terminal Soc Tolerance Percent
-             * @default 1
+             * @default 5
              */
             terminal_soc_tolerance_percent: number;
             /** Grid Import Cap Kw */
@@ -810,6 +830,46 @@ export interface components {
             dr_energy_kwh?: number | null;
             /** Dr Execution Cost Yuan Per Kwh */
             dr_execution_cost_yuan_per_kwh?: number | null;
+            /** Dr Baseline Source */
+            dr_baseline_source?: components["schemas"]["DrBaselineSource"] | null;
+            /** Dr Baseline Grid Import Kw */
+            dr_baseline_grid_import_kw?: number[] | null;
+            /** Dr Reference Plan Id */
+            dr_reference_plan_id?: string | null;
+            /** Is Dr Reference */
+            is_dr_reference?: boolean;
+            /** Storage Capacity Kwh */
+            storage_capacity_kwh?: number | null;
+            /** Storage Soc Min Percent */
+            storage_soc_min_percent?: number | null;
+            /** Storage Soc Max Percent */
+            storage_soc_max_percent?: number | null;
+            /** Storage Eta Charge */
+            storage_eta_charge?: number | null;
+            /** Storage Eta Discharge */
+            storage_eta_discharge?: number | null;
+            /** Storage Switch Cost Yuan Per Transition */
+            storage_switch_cost_yuan_per_transition?: number | null;
+            /** Dispatch Reserve Ratio */
+            dispatch_reserve_ratio?: number;
+            /** Min Charge Kw */
+            min_charge_kw?: number;
+            /** Min Discharge Kw */
+            min_discharge_kw?: number;
+            /** Charge Start Cost Yuan Per Start */
+            charge_start_cost_yuan_per_start?: number | null;
+            /** Discharge Start Cost Yuan Per Start */
+            discharge_start_cost_yuan_per_start?: number | null;
+        };
+        /** StrategyExecutionPoint */
+        StrategyExecutionPoint: {
+            ts: string;
+            planned_kw: number;
+            executed_kw: number;
+            status: string;
+            reason_codes: string[];
+            commitment_deviation_kw: number;
+            terminal_soc_deviation_percent: number;
         };
         /** CreateScenarioRequest */
         CreateScenarioRequest: {
@@ -986,6 +1046,8 @@ export interface components {
             /** Marginal Benefit Yuan */
             marginal_benefit_yuan: number;
         };
+        /** DrBaselineSource */
+        DrBaselineSource: "EXTERNAL" | "REFERENCE_PLAN";
         /** DisplayIndicators */
         DisplayIndicators: {
             /** Pv Self Use Rate Percent */
@@ -1511,6 +1573,16 @@ export interface components {
              */
             export_limit_kw: number;
         };
+        /** DeviceParameterVersion */
+        DeviceParameterVersion: {
+            id: string;
+            park_id: string;
+            version: number;
+            effective_from: string;
+            created_at: string;
+            storage_spec: components["schemas"]["StorageSpec"];
+            grid_connection: components["schemas"]["GridConnection"];
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -1671,6 +1743,7 @@ export interface components {
             /** Meter Points */
             meter_points: components["schemas"]["MeterPoint"][];
             tariff_plan: components["schemas"]["TariffPlan"];
+            device_parameter_version: components["schemas"]["DeviceParameterVersion"];
         };
         /** ParkList */
         ParkList: {

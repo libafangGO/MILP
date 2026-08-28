@@ -3,10 +3,8 @@ from __future__ import annotations
 from scripts.run_stage1_acceptance import (
     AcceptanceReport,
     DailyAcceptanceResult,
-    ScenarioAcceptanceResult,
     evaluate_daily_result,
     evaluate_report,
-    evaluate_scenario,
 )
 
 
@@ -29,7 +27,7 @@ def test_daily_result_passes_only_when_plan_execution_and_benefit_are_valid() ->
     ]
 
 
-def test_scenario_and_report_fail_when_any_day_fails() -> None:
+def test_report_fails_when_any_day_fails() -> None:
     good_day = DailyAcceptanceResult(
         day="2026-08-05",
         plan_id="plan_001",
@@ -39,15 +37,8 @@ def test_scenario_and_report_fail_when_any_day_fails() -> None:
         net_benefit_yuan=120.0,
     )
     bad_day = good_day.model_copy(update={"point_count": 95})
-    scenario = ScenarioAcceptanceResult(
-        scenario_id="scn_S01",
-        run_days=2,
-        days=[good_day, bad_day],
-    )
 
-    evaluated = evaluate_scenario(scenario)
-    assert evaluated.passed is False
-    assert evaluated.errors == ["2026-08-05: point_count 必须为 96，实际 95"]
+    report = evaluate_report(AcceptanceReport(run_days=2, days=[good_day, bad_day]))
 
-    report = evaluate_report(AcceptanceReport(scenarios=[evaluated]))
     assert report.passed is False
+    assert report.days[1].errors == ["point_count 必须为 96，实际 95"]

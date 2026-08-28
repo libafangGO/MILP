@@ -152,10 +152,14 @@ Scenario(参数+种子)
                                  └→ DispatchPlan (96 × dispatch_point)
                                       └→ 约束校验器（独立于求解器复算）
                                            └→ 发布 PUBLISHED_SIMULATION
-                                                └→ 仿真执行器逐点推进 SOC
+                                      └→ 仿真执行器逐点推进 SOC
                                                      └→ execution_point
                                                           └→ 日终收益核算 benefit_result
 ```
+
+阶段二日内滚动优化在已发布日前计划和执行控制器之间增加一层：日前计划保持冻结，
+每个 15 分钟边界以当前状态和仅含历史前缀的短期预测生成独立的剩余日提案，只将首点请求
+交给执行控制器。滚动快照、运行和提案均只增不改，绝不覆盖 `DispatchPlan`。
 
 ### 5.1 Snapshot 冻结时机
 
@@ -179,6 +183,7 @@ Scenario(参数+种子)
 | `daily_forecast` | 仿真日 23:00 | 生成次日负荷/光伏预测 |
 | `day_ahead_optimize` | 仿真日 23:15 | 冻结快照 → 求解 → 校验 → 存计划 |
 | `advance_simulation` | 每仿真 15 分钟 | 推进执行器，写 execution_point |
+| `intraday_rolling_tick` | 每仿真 15 分钟 | 先结算已完成区间，再以 `ts < data_cutoff_time` 的实测前缀生成剩余日短期预测和滚动提案 |
 | `daily_review` | 仿真日 23:55 | 计算基线成本、优化成本、收益 |
 
 任务队列用 Redis + Arq。所有任务：

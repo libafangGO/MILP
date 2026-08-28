@@ -4,6 +4,14 @@
 > 基础路径：`/api/v1`。
 > 统一响应：所有业务接口均返回 `Envelope<T>`。
 
+## 策略时点解释接口
+
+`GET /parks/{park_id}/strategy-day-view?day=YYYY-MM-DD&plan_id={plan_id}` 返回指定计划版本的策略曲线，并回显 `plan_id`、`plan_version` 和 `snapshot_id`。
+
+`GET /parks/{park_id}/strategy-point-explanation?day=YYYY-MM-DD&slot=HH:MM&plan_id={plan_id}` 返回一个 15 分钟区间的日前计划解释和执行解释。`slot` 只允许 `00:00` 至 `23:45` 的 15 分钟边界；`24:00` 是展示终点，不是可选区间。
+
+执行解释的 `source` 分为 `ACTUAL_EXECUTION_REPLAY`、`PLAN_FOLLOW_COMPATIBILITY` 和 `LEGACY_UNKNOWN`。只有第一种允许展示真实执行偏差与执行原因；兼容记录和历史未知记录必须明确显示缺少真实执行证据。
+
 ## 1. 统一响应结构
 
 ```json
@@ -48,8 +56,8 @@
 | 电网购电 | `grid_import_kw` 非负 |
 | 电网上网 | `grid_export_kw` 非负 |
 | SOC | 0-100%，阶段一约束 10%-90% |
-| 电价 | EUR/kWh（过渡期 API 字段名仍含 `yuan`） |
-| 金额 | EUR（过渡期 API 字段名仍含 `yuan`） |
+| 电价 | 元/kWh |
+| 金额 | 元 |
 
 ## 3. 健康检查
 
@@ -177,9 +185,9 @@
 | `eta_discharge` | number | 放电效率 |
 | `max_charge_kw` | number | 最大充电功率 |
 | `max_discharge_kw` | number | 最大放电功率 |
-| `degradation_cost_per_kwh` | number | 单位吞吐衰减成本，EUR/kWh（字段名后续统一） |
+| `degradation_cost_per_kwh` | number | 单位吞吐衰减成本，元/kWh |
 
-当前默认示例：`4000 kWh`，SOC `10%-90%`，充/放效率 `0.95`，最大充/放电 `2000 kW`，衰减成本 `0.015 EUR/kWh`。
+当前默认示例：`4000 kWh`，SOC `10%-90%`，充/放效率 `0.95`，最大充/放电 `2000 kW`，衰减成本 `0.117 元/kWh`。
 
 ### `PvSpec`
 
@@ -233,6 +241,10 @@
 
 响应：`TariffPlan`。
 
+### `GET /tariffs/dynamic?park_id={park_id}&day={date}`
+
+用途：读取日前优化实际采用的 96 点动态购电价。`unit` 固定为 `CNY/kWh`，每个 `points[].price_yuan_per_kwh` 均为元/kWh；`conversion` 固定说明 `ENTSO-E EUR/MWh ÷ 1000 × 7.80 = CNY/kWh`。
+
 ### `GET /tariffs/{plan_id}`
 
 响应：`TariffPlan`。
@@ -278,7 +290,7 @@
 | `price_yuan_per_kwh` | number | 购电电价 |
 | `season` | string/null | 季节标签 |
 
-当前默认演示电价：谷 `0.08`、平 `0.12-0.16`、峰 `0.24-0.28`、尖 `0.36` EUR/kWh，上网 `0.06` EUR/kWh。
+当前默认演示电价：谷 `0.624`、平 `0.936-1.248`、峰 `1.872-2.184`、尖 `2.808` 元/kWh，上网 `0.468` 元/kWh。动态购电价来自 ENTSO-E，按 `EUR/MWh ÷ 1000 × 7.80` 换算为元/kWh；响应中的 `conversion` 字段返回该规则。
 
 ## 7. 时序数据接口
 
@@ -438,7 +450,21 @@
 | `run` | `ForecastRun` | 预测任务元数据 |
 | `points` | `ForecastPoint[]` | 96 点预测 |
 
-### `GET /forecasts/runs?park_id={park_id}`
+### 阶段二日内滚动优化
+
+`POST /workflows/intraday:run` 的请求包含 `park_id` 和可选的带时区 `issue_time`。响应至少返回：
+`base_plan_id`、`issue_time`、`data_cutoff_time`、`intraday_run_id`、`request_source`、
+`requested_storage_kw`、`commanded_storage_kw` 与可空 `fallback_reason`。
+
+`GET /intraday-runs/{id}` 返回不可变快照摘要、求解状态、基础日前计划、短期预测运行 ID、
+剩余提案点和首点执行请求。提案点单独存储，不复用 `DispatchPoint`，且 `points` 数量为当前
+时点至日末的 `1..96` 点。
+
+### `GET /forecasts/runs?park_id={park_id}&purpose={purpose}`
+
+`purpose` 可选，取值 `DAY_AHEAD` 或 `INTRADAY`。不传时保持兼容并返回全部预测运行；大屏初始化传 `DAY_AHEAD`，避免读取逐 15 分钟保存的日内预测运行。
+
+`StrategyDayView` 的 `intraday_storage_power_kw`、`intraday_storage_soc_percent`、`intraday_grid_power_kw` 分别是日内滚动的储能功率、区间边界 SOC、区间净电网功率。功率长度为 96，SOC 长度为 97；净电网功率为购电正、上网负。
 
 响应 `ForecastRunList`：
 
@@ -509,10 +535,16 @@
 | `forecast_run_ids.pv` | string | 是 | 光伏预测任务 ID |
 | `tariff_plan_id` | string | 是 | 电价方案 ID |
 | `objective_profile` | `ObjectiveProfile` | 否 | 默认 `STAGE_1_ARBITRAGE` |
-| `parameter_version` | string | 否 | 默认 `opt-param-v1` |
+| `parameter_version` | string | 否 | 默认 `opt-param-v3` |
 | `initial_soc_percent` | number | 是 | 初始 SOC，0-100 |
 | `terminal_soc_policy` | `TerminalSocPolicy` | 否 | 默认回到初始 SOC |
 | `terminal_soc_tolerance_percent` | number | 否 | 默认 1.0 |
+| `dispatch_reserve_ratio` | number | 否 | 日前 PCS 连续功率预留比例，范围 0-1，默认 0；日前额定上限乘以 `(1-ratio)` |
+| `min_charge_kw` | number | 否 | 最小充电调度功率，默认 0；不是 PCS 固定物理参数 |
+| `min_discharge_kw` | number | 否 | 最小放电调度功率，默认 0；不是 PCS 固定物理参数 |
+| `charge_start_cost_yuan_per_start` | number/null | 否 | 充电启动真实成本，元/次；未提供时回退兼容的统一启动成本 |
+| `discharge_start_cost_yuan_per_start` | number/null | 否 | 放电启动真实成本，元/次；未提供时回退兼容的统一启动成本 |
+| `storage_switch_cost_yuan_per_transition` | number/null | 否 | 兼容字段；未分别提供方向启动成本时，作为两类启动成本的共同取值 |
 | `grid_import_cap_kw` | number/null | 否 | 购电容量上限，用于需量与容量控制 |
 | `demand_price_yuan_per_kw_day` | number/null | 否 | 日折算需量价格，计入峰值购电成本 |
 | `dr_start_time` | string/null | 否 | DR 开始时刻，格式 `HH:MM` |
@@ -605,6 +637,11 @@
 | `dr_execution_cost_yuan` | number | 需求响应执行成本 |
 | `gross_benefit_yuan` | number | 毛收益 |
 | `degradation_cost_yuan` | number | 储能衰减成本 |
+| `charge_start_count` | integer | 充电启动次数 |
+| `discharge_start_count` | integer | 放电启动次数 |
+| `charge_start_cost_yuan` | number | 充电启动成本（元） |
+| `discharge_start_cost_yuan` | number | 放电启动成本（元） |
+| `storage_start_cost_yuan` | number | 总启动成本（元） |
 | `net_benefit_yuan` | number | 净收益 |
 | `throughput_kwh` | number | 储能吞吐量 |
 | `equivalent_cycles` | number | 等效循环次数 |
@@ -627,6 +664,11 @@
 | `dr_execution_cost_yuan` | number | 需求响应执行成本 |
 | `gross_benefit_yuan` | number | 毛收益 |
 | `degradation_cost_yuan` | number | 衰减成本 |
+| `charge_start_count` | integer | 充电启动次数 |
+| `discharge_start_count` | integer | 放电启动次数 |
+| `charge_start_cost_yuan` | number | 充电启动成本（元） |
+| `discharge_start_cost_yuan` | number | 放电启动成本（元） |
+| `storage_start_cost_yuan` | number | 总启动成本（元） |
 | `net_benefit_yuan` | number | 净收益 |
 | `throughput_kwh` | number | 吞吐量 |
 | `equivalent_cycles` | number | 等效循环 |
@@ -701,9 +743,28 @@
 | `storage_power_kw` | number | 正放电、负充电 |
 | `soc_percent` | number | SOC 百分数 |
 
+### `GET /parks/{park_id}/energy-statistics?period={period}&anchor={date}`
+
+按 `Europe/Berlin` 自然日边界，读取后端预先计算并持久化的日、月或季度电量快照。该接口只服务于看板统计展示，不提供收益结算。
+
+快照由 `dashboard_snapshot_builder` 在遥测批量写入、历史数据准备或显式重建时生成：日快照由 15 分钟遥测聚合，月/季度快照由日快照汇总。查询接口只读 `energy_statistics_snapshots`，不会在请求时重新扫描遥测或执行计划。
+
+| 参数/字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `period` | `day` / `month` / `quarter` | 否 | 统计周期，默认 `month` |
+| `anchor` | date | 否 | 周期锚点日期，默认使用仿真 Clock 当前日期 |
+| `park_id` | string | - | 园区 ID |
+| `period_start` | datetime | - | 周期起点，带 `Europe/Berlin` 偏移 |
+| `period_end` | datetime | - | 周期终点，左闭右开 |
+| `as_of` | datetime | - | 后端仿真 Clock 的聚合截止时间 |
+| `source` | `TELEMETRY_AGGREGATION` | - | 后端遥测聚合来源标识 |
+| `energy` | `DailyEnergyTotals` | - | 周期内按 15 分钟遥测积分得到的电量 |
+
+`energy` 仍包含 `load_kwh`、`pv_generation_kwh`、`grid_import_kwh`、`grid_export_kwh`、`storage_charge_kwh`、`storage_discharge_kwh`；前端不得自行累加时间线或跨周期补值。无数据时接口返回资源不可用错误。
+
 ### `GET /benefits/trend?park_id={park_id}&days={days}`
 
-`days` 默认 30、最大 30。响应 `BenefitTrend`：
+`days` 默认 30、最大 400。响应 `BenefitTrend`。数据只读 `dashboard_benefit_snapshots`，新 MILP 计划落库时同步更新，历史数据通过 `scripts/rebuild_dashboard_snapshots.py` 回填：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|

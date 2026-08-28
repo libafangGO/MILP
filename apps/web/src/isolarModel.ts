@@ -30,7 +30,7 @@ export const getDashboardTab = (value: string): DashboardTab =>
 
 export const overviewStatisticTabs = ["日", "月", "季度"] as const;
 export type OverviewStatisticMode = (typeof overviewStatisticTabs)[number];
-export const realtimePowerResolutionLabel = "实时 · 5min";
+export const realtimePowerResolutionLabel = "实时 · 15min";
 
 // ---------------------------------------------------------------------------
 // 能流场景：设备标签位置与路径几何（纯展示，坐标系 viewBox 720x430）
@@ -42,6 +42,14 @@ export type FlowPathId = "grid-bus" | "pv-bus" | "storage-bus" | "bus-load";
 export interface FlowPath {
   id: FlowPathId;
   d: string;
+}
+
+export interface FlowAnimation {
+  pathId: FlowPathId;
+  path: string;
+  reverse: boolean;
+  durationSeconds: number;
+  particleCount: number;
 }
 
 interface FlowPoint {
@@ -84,6 +92,18 @@ export const flowPaths: FlowPath[] = [
   { id: "bus-load", d: "M415 190 L383 207" }
 ];
 
+const flowMotionPathByBranch = {
+  grid_to_bus: { pathId: "grid-bus", path: "M254 162 L383 207", fromNode: "grid", toNode: "bus" },
+  pv_to_bus: { pathId: "pv-bus", path: "M155 256 L318 185", fromNode: "pv", toNode: "bus" },
+  storage_to_bus: {
+    pathId: "storage-bus",
+    path: roundedPolylinePath([{ x: 435, y: 355 }, { x: 500, y: 383 }, { x: 650, y: 300 }, { x: 383, y: 207 }]),
+    fromNode: "storage",
+    toNode: "bus"
+  },
+  bus_to_load: { pathId: "bus-load", path: "M383 207 L415 190", fromNode: "bus", toNode: "load" }
+} as const;
+
 /** API 支路 id → 场景路径 id */
 export const branchToPathId: Record<string, FlowPathId> = {
   grid_to_bus: "grid-bus",
@@ -101,6 +121,23 @@ export const flowDeviceLabels: Array<{ id: FlowDeviceId; label: string }> = [
 
 /** 支路功率是否足以显示流动动画 */
 export const isBranchActive = (powerKw: number): boolean => Math.abs(powerKw) > 1e-6;
+
+/** Maps API branch state to visual-only motion; it never participates in energy calculations. */
+export const flowAnimationForBranch = (branch: EnergyFlowBranch): FlowAnimation | null => {
+  if (!isBranchActive(branch.power_kw)) return null;
+  const motionPath = flowMotionPathByBranch[branch.id as keyof typeof flowMotionPathByBranch];
+  if (!motionPath) return null;
+
+  const isForward = branch.from_node === motionPath.fromNode && branch.to_node === motionPath.toNode;
+  const intensity = Math.min(Math.abs(branch.power_kw) / 1200, 1);
+  return {
+    pathId: motionPath.pathId,
+    path: motionPath.path,
+    reverse: !isForward,
+    durationSeconds: Number((3.5 - intensity * 1.7).toFixed(2)),
+    particleCount: 1 + Math.round(intensity * 2)
+  };
+};
 
 /** 储能支路的带符号展示值：放电为正、充电为负（平台符号约定） */
 export const storageSignedPower = (branch: EnergyFlowBranch | undefined): number => {
@@ -165,11 +202,42 @@ export const formatYuan = (value: number): string =>
 export const formatPercent = (value: number): string =>
   `${value.toLocaleString("zh-CN", { maximumFractionDigits: 1 })}%`;
 
+export const integerTooltipValue = (value: unknown): string => {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return Math.round(value).toLocaleString("zh-CN");
+};
+
 /** ISO 时间戳 → "HH:MM" */
-export const timeLabelOf = (iso: string): string => iso.slice(11, 16);
+export const timeLabelOf = (iso: string): string => {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Berlin",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(new Date(iso));
+  const hour = parts.find((part) => part.type === "hour")?.value ?? iso.slice(11, 13);
+  const minute = parts.find((part) => part.type === "minute")?.value ?? iso.slice(14, 16);
+  return `${hour}:${minute}`;
+};
+
+/** 策略页固定演示网格的时间戳已经带有正确的本地偏移，按其墙上时间显示。 */
+/** 策略页时间统一按德国本地时区显示，兼容夏令时切换。 */
+export const strategyTimeLabelOf = (iso: string): string => timeLabelOf(iso);
 
 /** ISO 时间戳 → "MM-DD HH:MM" */
-export const shortTimeOf = (iso: string): string => `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
+export const shortTimeOf = (iso: string): string => {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Berlin",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(new Date(iso));
+  const month = parts.find((part) => part.type === "month")?.value ?? iso.slice(5, 7);
+  const day = parts.find((part) => part.type === "day")?.value ?? iso.slice(8, 10);
+  return `${month}-${day} ${timeLabelOf(iso)}`;
+};
 
 // ---------------------------------------------------------------------------
 // 视图模型映射（纯函数，输入全部为 API 数据）
@@ -298,10 +366,10 @@ export const planToWindows = (points: DispatchPointResponse[]): PlanWindow[] => 
       continue;
     }
     if (current !== null && current.action === action) {
-      current.to = timeLabelOf(point.time);
+      current.to = strategyTimeLabelOf(point.time);
     } else {
       if (current !== null) windows.push(current);
-      current = { from: timeLabelOf(point.time), to: timeLabelOf(point.time), action };
+      current = { from: strategyTimeLabelOf(point.time), to: strategyTimeLabelOf(point.time), action };
     }
   }
   if (current !== null) windows.push(current);
@@ -312,8 +380,8 @@ export const planToWindows = (points: DispatchPointResponse[]): PlanWindow[] => 
 export const windowText = (window: PlanWindow): string => `${window.from}~${window.to}`;
 
 /** 横轴刻度：00 / 04 / … / 24 */
-export const dayAxisTick = (index: number): string =>
-  index === DAY_SLOTS - 1 ? "24" : index % 16 === 0 ? String(index / 4).padStart(2, "0") : "";
+export const dayAxisTick = (index: number, pointCount = DAY_SLOTS): string =>
+  index === pointCount - 1 ? "24" : index % 16 === 0 ? String(index / 4).padStart(2, "0") : "";
 
 // ---------------------------------------------------------------------------
 // 图表配色（全站统一）

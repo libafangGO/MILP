@@ -20,8 +20,9 @@ from pydantic import BaseModel, Field
 from energy_api.deps import ClockDep, RequestIdDep, SessionDep, SettingsDep
 from energy_api.repositories import ParkRepository, TelemetryRepository
 from energy_api.response import Envelope, ok
+from energy_api.services.dashboard_snapshot_builder import refresh_energy_statistics_for_dates
 from energy_core.errors import NotFoundError, ValidationError
-from energy_core.timegrid import require_aware
+from energy_core.timegrid import PARK_TIMEZONE, require_aware
 from energy_domain import QualityCode, TelemetryPoint
 
 router = APIRouter(tags=["telemetry"])
@@ -119,6 +120,16 @@ def batch_ingest(
         )
 
     accepted = telemetry_repo.upsert_many(resolved)
+
+    if accepted:
+        affected_dates = {point.ts.astimezone(PARK_TIMEZONE).date() for point in resolved}
+        for park_id in park_repo.park_ids_for_point_ids([point.point_id for point in resolved]):
+            refresh_energy_statistics_for_dates(
+                session,
+                park_id=park_id,
+                dates=affected_dates,
+                as_of=received_at,
+            )
 
     if idempotency_key:
         telemetry_repo.record_batch(

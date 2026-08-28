@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.contract
 
 
-def test_day_ahead_workflow_runs_forecast_optimize_and_publish(client: TestClient) -> None:
+def test_day_ahead_workflow_runs_forecast_optimize_and_publish(
+    client: TestClient,
+    seed_telemetry,
+) -> None:
+    seed_telemetry(date(2026, 7, 22), 15)
     response = client.post(
         "/api/v1/workflows/day-ahead:run",
         json={
             "park_id": "park_demo_001",
-            "scenario_id": "scn_S01",
             "plan_date": "2026-08-05",
-            "history_days": 15,
             "initial_soc_percent": 50.0,
         },
     )
@@ -22,8 +26,6 @@ def test_day_ahead_workflow_runs_forecast_optimize_and_publish(client: TestClien
     data = response.json()["data"]
     assert data["park_id"] == "park_demo_001"
     assert data["plan_date"] == "2026-08-05"
-    assert data["scenario"]["scenario_id"] == "scn_S01"
-    assert data["scenario"]["days"] == 15
     assert data["load_forecast_run_id"].startswith("fc_load_")
     assert data["pv_forecast_run_id"].startswith("fc_pv_")
     assert data["plan_id"].startswith("plan_")
@@ -36,81 +38,53 @@ def test_day_ahead_workflow_runs_forecast_optimize_and_publish(client: TestClien
     assert len(plan["points"]) == 96
 
 
-def test_day_ahead_workflow_replaces_legacy_generator_with_citylearn_provider(
+def test_day_ahead_workflow_uses_simulation_clock_date_by_default(
     client: TestClient,
+    seed_telemetry,
 ) -> None:
-    response = client.post(
-        "/api/v1/workflows/day-ahead:run",
-        json={
-            "park_id": "park_demo_001",
-            "scenario_id": "scn_S01",
-            "plan_date": "2026-08-05",
-            "history_days": 15,
-            "initial_soc_percent": 50.0,
-        },
-    )
-
-    assert response.status_code == 201
-
-    telemetry = client.get(
-        "/api/v1/telemetry",
-        params=[
-            ("point_ids", "mp_load_total"),
-            ("point_ids", "mp_grid_import"),
-            ("point_ids", "mp_storage_soc"),
-            ("start", "2026-08-05T00:00:00+02:00"),
-            ("end", "2026-08-06T00:00:00+02:00"),
-        ],
-    )
-    assert telemetry.status_code == 200
-    items = telemetry.json()["data"]["items"]
-    assert len(items) == 288
-    assert {item["point_id"] for item in items} == {
-        "mp_load_total",
-        "mp_grid_import",
-        "mp_storage_soc",
-    }
-    assert {item["source"] for item in items} == {
-        "CITYLEARN:baeda_3dem:scn_S01"
-    }
-    assert all("+02:00" in item["ts"] for item in items)
-
-
-def test_day_ahead_workflow_uses_simulation_clock_date_by_default(client: TestClient) -> None:
     clock = client.get("/api/v1/simulation/clock").json()["data"]
-    expected_plan_date = clock["now"][:10]
+    expected_plan_date = date.fromisoformat(clock["now"][:10])
+    seed_telemetry(expected_plan_date - timedelta(days=15), 17)
 
     response = client.post(
         "/api/v1/workflows/day-ahead:run",
-        json={"park_id": "park_demo_001", "scenario_id": "scn_S03"},
+        json={"park_id": "park_demo_001"},
     )
 
     assert response.status_code == 201
     data = response.json()["data"]
-    assert data["plan_date"] == expected_plan_date
-    assert data["scenario"]["scenario_id"] == "scn_S03"
+    assert data["plan_date"] == expected_plan_date.isoformat()
 
 
-def test_day_ahead_workflow_accepts_frontend_friendly_alias(client: TestClient) -> None:
+def test_day_ahead_workflow_accepts_frontend_friendly_alias(
+    client: TestClient,
+    seed_telemetry,
+) -> None:
+    clock = client.get("/api/v1/simulation/clock").json()["data"]
+    plan_date = date.fromisoformat(clock["now"][:10])
+    seed_telemetry(plan_date - timedelta(days=15), 17)
+
     response = client.post(
         "/api/v1/workflows/day-ahead/run",
-        json={"park_id": "park_demo_001", "scenario_id": "scn_S02"},
+        json={"park_id": "park_demo_001"},
     )
 
     assert response.status_code == 201
     data = response.json()["data"]
-    assert data["scenario"]["scenario_id"] == "scn_S02"
     assert data["load_forecast_run_id"].startswith("fc_load_")
     assert data["pv_forecast_run_id"].startswith("fc_pv_")
     assert data["plan_status"] == "PUBLISHED_SIMULATION"
 
 
-def test_day_ahead_workflow_can_run_seven_simulation_days(client: TestClient) -> None:
+def test_day_ahead_workflow_can_run_seven_simulation_days(
+    client: TestClient,
+    seed_telemetry,
+) -> None:
+    seed_telemetry(date(2026, 7, 21), 22)
     response = client.post(
         "/api/v1/workflows/day-ahead:run",
         json={
             "park_id": "park_demo_001",
-            "scenario_id": "scn_S01",
             "plan_date": "2026-08-05",
             "run_days": 7,
         },
@@ -133,14 +107,73 @@ def test_day_ahead_workflow_can_run_seven_simulation_days(client: TestClient) ->
     assert all(item["point_count"] == 96 for item in data["days"])
 
 
-def test_day_ahead_workflow_runs_on_europe_dst_start_day(client: TestClient) -> None:
+def test_day_ahead_workflow_uses_plan_snapshot_for_execution(
+    client: TestClient,
+    seed_telemetry,
+) -> None:
+    seed_telemetry(date(2026, 7, 22), 15)
     response = client.post(
         "/api/v1/workflows/day-ahead:run",
         json={
             "park_id": "park_demo_001",
-            "scenario_id": "scn_S01",
+            "plan_date": "2026-08-05",
+        },
+    )
+
+    assert response.status_code == 201
+    workflow = response.json()["data"]
+    review = client.get(
+        "/api/v1/reviews/daily",
+        params={"park_id": "park_demo_001", "day": "2026-08-05"},
+    ).json()["data"]
+
+    assert review["plan_id"] == workflow["plan_id"]
+    assert all("status" in point for point in review["execution_points"])
+
+
+def test_day_ahead_workflow_replays_actual_load_pv_while_following_plan_power(
+    client: TestClient,
+    seed_telemetry,
+) -> None:
+    seed_telemetry(date(2026, 7, 22), 15)
+    response = client.post(
+        "/api/v1/workflows/day-ahead:run",
+        json={"park_id": "park_demo_001", "plan_date": "2026-08-05"},
+    )
+
+    assert response.status_code == 201
+    view = client.get(
+        "/api/v1/parks/park_demo_001/strategy-day-view",
+        params={"day": "2026-08-05"},
+    ).json()["data"]
+    soc_plan = [point["value"] for point in view["storage"]["soc_plan"]]
+    soc_actual = [point["value"] for point in view["storage"]["soc_actual"]]
+
+    assert all(
+        abs(plan - actual) <= 1e-3
+        for plan, actual in zip(soc_plan, soc_actual, strict=True)
+        if plan is not None and actual is not None
+    )
+    assert all(
+        point["planned_kw"] == pytest.approx(point["executed_kw"])
+        for point in view["storage"]["execution"]
+    )
+    assert all(
+        "PLANNED_GRID_CORRECTION" not in point["reason_codes"]
+        for point in view["storage"]["execution"]
+    )
+
+
+def test_day_ahead_workflow_runs_on_europe_dst_start_day(
+    client: TestClient,
+    seed_telemetry,
+) -> None:
+    seed_telemetry(date(2026, 3, 15), 15)
+    response = client.post(
+        "/api/v1/workflows/day-ahead:run",
+        json={
+            "park_id": "park_demo_001",
             "plan_date": "2026-03-29",
-            "history_days": 15,
             "initial_soc_percent": 50.0,
         },
     )

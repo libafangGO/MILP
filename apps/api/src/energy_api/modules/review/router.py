@@ -33,6 +33,11 @@ class ReviewBenefitResponse(BaseModel):
     dr_execution_cost_yuan: float = 0.0
     gross_benefit_yuan: float
     degradation_cost_yuan: float
+    charge_start_count: int
+    discharge_start_count: int
+    charge_start_cost_yuan: float
+    discharge_start_cost_yuan: float
+    storage_start_cost_yuan: float
     net_benefit_yuan: float
     throughput_kwh: float
     equivalent_cycles: float
@@ -86,6 +91,11 @@ def _to_response(
             dr_execution_cost_yuan=stored.benefit.dr_execution_cost_yuan,
             gross_benefit_yuan=stored.benefit.gross_benefit_yuan,
             degradation_cost_yuan=stored.benefit.degradation_cost_yuan,
+            charge_start_count=stored.benefit.charge_start_count,
+            discharge_start_count=stored.benefit.discharge_start_count,
+            charge_start_cost_yuan=stored.benefit.charge_start_cost_yuan,
+            discharge_start_cost_yuan=stored.benefit.discharge_start_cost_yuan,
+            storage_start_cost_yuan=stored.benefit.storage_start_cost_yuan,
             net_benefit_yuan=stored.benefit.net_benefit_yuan,
             throughput_kwh=stored.benefit.throughput_kwh,
             equivalent_cycles=stored.benefit.equivalent_cycles,

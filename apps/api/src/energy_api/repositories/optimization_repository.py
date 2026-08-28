@@ -16,7 +16,8 @@ from energy_api.db.models import (
     OptimizationRunRow,
     SnapshotRow,
 )
-from energy_core.errors import DomainError, NotFoundError
+from energy_api.repositories.dashboard_statistics_repository import DashboardStatisticsRepository
+from energy_core.errors import DomainError, NotFoundError, ValidationError
 from energy_core.timegrid import from_storage, to_storage
 from energy_domain import (
     BenefitResult,
@@ -37,6 +38,23 @@ class StoredOptimization:
     plan: DispatchPlan
     benefit: BenefitResult
     snapshot_payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class StoredBenefitTrend:
+    plan_id: str
+    plan_version: int
+    period_start: date
+    objective_profile: ObjectiveProfile
+    gross_benefit_yuan: float
+    degradation_cost_yuan: float
+    net_benefit_yuan: float
+
+
+@dataclass(frozen=True)
+class LatestPlanRef:
+    plan_date: date
+    plan_id: str
 
 
 def _to_run(row: OptimizationRunRow) -> OptimizationRun:
@@ -97,6 +115,11 @@ def _to_benefit(row: BenefitResultRow) -> BenefitResult:
         export_revenue_yuan=row.export_revenue_yuan,
         dr_execution_cost_yuan=row.dr_execution_cost_yuan,
         degradation_cost_yuan=row.degradation_cost_yuan,
+        charge_start_count=row.charge_start_count,
+        discharge_start_count=row.discharge_start_count,
+        charge_start_cost_yuan=row.charge_start_cost_yuan,
+        discharge_start_cost_yuan=row.discharge_start_cost_yuan,
+        storage_start_cost_yuan=row.storage_start_cost_yuan,
         gross_benefit_yuan=row.gross_benefit_yuan,
         net_benefit_yuan=row.net_benefit_yuan,
         throughput_kwh=row.throughput_kwh,
@@ -118,6 +141,7 @@ class OptimizationRepository:
         snapshot_payload: dict[str, Any],
         sim_time: datetime,
         version: int,
+        is_dr_reference: bool = False,
     ) -> StoredOptimization:
         identity = snapshot_id.removeprefix("snap_")
         run_id = f"opt_{identity}"
@@ -161,6 +185,7 @@ class OptimizationRepository:
             version=version,
             status=plan.status.value,
             published_at=to_storage(plan.published_at) if plan.published_at else None,
+            is_dr_reference=is_dr_reference,
             points=[
                 DispatchPointRow(
                     plan_id=plan.id,
@@ -189,6 +214,11 @@ class OptimizationRepository:
                 export_revenue_yuan=result.benefit.export_revenue_yuan,
                 dr_execution_cost_yuan=result.benefit.dr_execution_cost_yuan,
                 degradation_cost_yuan=result.benefit.degradation_cost_yuan,
+                charge_start_count=result.benefit.charge_start_count,
+                discharge_start_count=result.benefit.discharge_start_count,
+                charge_start_cost_yuan=result.benefit.charge_start_cost_yuan,
+                discharge_start_cost_yuan=result.benefit.discharge_start_cost_yuan,
+                storage_start_cost_yuan=result.benefit.storage_start_cost_yuan,
                 gross_benefit_yuan=result.benefit.gross_benefit_yuan,
                 net_benefit_yuan=result.benefit.net_benefit_yuan,
                 throughput_kwh=result.benefit.throughput_kwh,
@@ -200,6 +230,17 @@ class OptimizationRepository:
         self._session.add(run_row)
         self._session.add(plan_row)
         self._session.flush()
+        DashboardStatisticsRepository(self._session).upsert_benefit(
+            park_id=result.benefit.park_id,
+            period_start=result.benefit.period_start,
+            plan_id=plan.id,
+            plan_version=version,
+            objective_profile=result.run.objective_profile,
+            gross_benefit_yuan=result.benefit.gross_benefit_yuan,
+            degradation_cost_yuan=result.benefit.degradation_cost_yuan,
+            net_benefit_yuan=result.benefit.net_benefit_yuan,
+            calculated_at=sim_time,
+        )
         return self.get_plan(plan.id)
 
     def get_run(self, run_id: str) -> OptimizationRun:
@@ -220,6 +261,23 @@ class OptimizationRepository:
             benefit=_to_benefit(row.benefit),
             snapshot_payload=dict(row.run.snapshot.payload),
         )
+
+    def get_plan_for_day(
+        self,
+        *,
+        plan_id: str,
+        park_id: str,
+        plan_date: date,
+    ) -> StoredOptimization:
+        stored = self.get_plan(plan_id)
+        if stored.plan.park_id != park_id or stored.plan.plan_date != plan_date:
+            raise ValidationError(
+                "调度计划与请求的园区或日期不一致",
+                plan_id=plan_id,
+                park_id=park_id,
+                plan_date=plan_date.isoformat(),
+            )
+        return stored
 
     def list_plans(
         self,
@@ -312,6 +370,73 @@ class OptimizationRepository:
                 latest[row.plan_date] = self.get_plan(row.id)
         return [latest[plan_date] for plan_date in sorted(latest)]
 
+    def latest_benefits_by_day(
+        self,
+        *,
+        park_id: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[StoredBenefitTrend]:
+        rows = self._session.execute(
+            select(
+                DispatchPlanRow.id,
+                DispatchPlanRow.plan_date,
+                DispatchPlanRow.version,
+                OptimizationRunRow.objective_profile,
+                BenefitResultRow.period_start,
+                BenefitResultRow.gross_benefit_yuan,
+                BenefitResultRow.degradation_cost_yuan,
+                BenefitResultRow.net_benefit_yuan,
+            )
+            .join(OptimizationRunRow, DispatchPlanRow.run_id == OptimizationRunRow.id)
+            .join(BenefitResultRow, BenefitResultRow.plan_id == DispatchPlanRow.id)
+            .where(
+                DispatchPlanRow.park_id == park_id,
+                DispatchPlanRow.plan_date >= start_date,
+                DispatchPlanRow.plan_date <= end_date,
+            )
+            .order_by(DispatchPlanRow.plan_date.asc(), DispatchPlanRow.version.desc())
+        ).all()
+        latest: dict[date, StoredBenefitTrend] = {}
+        for row in rows:
+            if row.plan_date in latest:
+                continue
+            latest[row.plan_date] = StoredBenefitTrend(
+                plan_id=row.id,
+                plan_version=row.version,
+                period_start=row.period_start,
+                objective_profile=ObjectiveProfile(row.objective_profile),
+                gross_benefit_yuan=row.gross_benefit_yuan,
+                degradation_cost_yuan=row.degradation_cost_yuan,
+                net_benefit_yuan=row.net_benefit_yuan,
+            )
+        return [latest[plan_date] for plan_date in sorted(latest)]
+
+    def latest_plan_refs_by_day(
+        self,
+        *,
+        park_id: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[LatestPlanRef]:
+        rows = self._session.execute(
+            select(DispatchPlanRow.id, DispatchPlanRow.plan_date, DispatchPlanRow.version)
+            .where(
+                DispatchPlanRow.park_id == park_id,
+                DispatchPlanRow.plan_date >= start_date,
+                DispatchPlanRow.plan_date <= end_date,
+            )
+            .order_by(DispatchPlanRow.plan_date.asc(), DispatchPlanRow.version.desc())
+        ).all()
+        latest: dict[date, LatestPlanRef] = {}
+        for row in rows:
+            if row.plan_date not in latest:
+                latest[row.plan_date] = LatestPlanRef(
+                    plan_date=row.plan_date,
+                    plan_id=row.id,
+                )
+        return [latest[plan_date] for plan_date in sorted(latest)]
+
     def next_version(self, *, park_id: str, plan_date: date) -> int:
         current = self._session.scalar(
             select(func.max(DispatchPlanRow.version)).where(
@@ -320,6 +445,29 @@ class OptimizationRepository:
             )
         )
         return int(current or 0) + 1
+
+    def get_dr_reference_plan(
+        self,
+        *,
+        plan_id: str,
+        park_id: str,
+        plan_date: date,
+    ) -> StoredOptimization:
+        stored = self.get_plan(plan_id)
+        row = self._session.get(DispatchPlanRow, plan_id)
+        if (
+            row is None
+            or not row.is_dr_reference
+            or stored.plan.park_id != park_id
+            or stored.plan.plan_date != plan_date
+        ):
+            raise DomainError("DR 参考计划必须为同园区、同日期且已显式标记的计划", plan_id=plan_id)
+        if len(stored.plan.points) != 96:
+            raise DomainError("DR 参考计划必须包含完整 96 点", plan_id=plan_id)
+        commitments = stored.snapshot_payload.get("execution_commitments", {})
+        if commitments.get("demand_response") is not None:
+            raise DomainError("DR 参考计划不得包含需求响应承诺", plan_id=plan_id)
+        return stored
 
     def publish_plan(self, plan_id: str, *, published_at: datetime) -> StoredOptimization:
         row = self._session.get(DispatchPlanRow, plan_id)

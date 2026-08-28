@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import type { DashboardData, EnergyDaySnapshot, EnergyDayTimelinePoint, EnergyDayView } from "../api/types";
 import { useEnergyDayView } from "../hooks/useEnergyDayView";
 import { chartColors, formatKwh, formatPercent, formatKw, timeLabelOf } from "../isolarModel";
+import { makePowerChartOption } from "../powerChart";
 
 const axisLabelStyle = { color: "#8b9099", fontSize: 10 };
 const splitLineStyle = { lineStyle: { color: "rgba(255,255,255,.08)", type: "dashed" as const } };
@@ -52,13 +53,11 @@ export const EnergyPage = ({ data }: { data: DashboardData }) => {
   const today = data.clock.now.slice(0, 10);
   const { data: energyDayView, error, loading, selection, refresh, selectDay, selectSlot } =
     useEnergyDayView(data.park.id, today);
-  const timeline = energyDayView?.timeline ?? [];
-  const snapshot = energyDayView?.snapshot ?? null;
+    const timeline = energyDayView?.timeline ?? [];
+    const snapshot = energyDayView?.snapshot ?? null;
+    const pvShare = snapshot ? pvShareLeader(snapshot) : null;
   const selectedSlot = energyDayView ? timeLabelOf(energyDayView.selected_slot_start) : selection.selectedSlotStart;
   const sourceLabelText = energyDayView ? dayViewSourceLabel(energyDayView) : "加载中";
-  const note = energyDayView
-    ? `${dayStatusLabel(energyDayView.day_status)} · ${sourceLabelText} · 截至 ${timeLabelOf(energyDayView.as_of)}`
-    : "正在加载统一快照";
   const chartEvents = {
     click: (params: { dataIndex?: number }) => {
       const point = params.dataIndex == null ? undefined : timeline[params.dataIndex];
@@ -69,47 +68,42 @@ export const EnergyPage = ({ data }: { data: DashboardData }) => {
     ? energyDayView.availability.reason ?? "所选日期缺少完整预测或已发布计划"
     : null;
 
+  const dayControls = (
+    <div className="energy-date-controls" aria-label="能源日视图日期选择">
+      <button type="button" aria-label="前一天" title="前一天" onClick={() => selectDay(addDays(selection.day, -1))}>
+        <ChevronLeft size={15} />
+      </button>
+      <input
+        type="date"
+        value={selection.day}
+        aria-label="选择日期"
+        onChange={(event) => selectDay(event.target.value)}
+      />
+      <button type="button" aria-label="今天" title="今天" onClick={() => selectDay(today)}>
+        <CalendarDays size={15} />
+      </button>
+      <button type="button" aria-label="后一天" title="后一天" onClick={() => selectDay(addDays(selection.day, 1))}>
+        <ChevronRight size={15} />
+      </button>
+      <button type="button" aria-label="刷新" title="刷新" onClick={() => void refresh()}>
+        <RefreshCw size={15} />
+      </button>
+    </div>
+  );
+
   return (
     <section className="energy-layout">
-      <div className="energy-day-toolbar">
-        <div className="energy-date-controls">
-          <button type="button" aria-label="前一日" title="前一日" onClick={() => selectDay(addDays(selection.day, -1))}>
-            <ChevronLeft size={15} />
-          </button>
-          <input
-            type="date"
-            value={selection.day}
-            onChange={(event) => selectDay(event.target.value)}
-          />
-          <button type="button" aria-label="今日" title="今日" onClick={() => selectDay(today)}>
-            <CalendarDays size={15} />
-          </button>
-          <button type="button" aria-label="后一日" title="后一日" onClick={() => selectDay(addDays(selection.day, 1))}>
-            <ChevronRight size={15} />
-          </button>
-          <button type="button" aria-label="刷新" title="刷新" onClick={() => void refresh()}>
-            <RefreshCw size={15} />
-          </button>
-        </div>
-        <div className="energy-source-strip">
-          <span>{selection.day}</span>
-          <strong>{selectedSlot ?? "--:--"}</strong>
-          <em>{sourceLabelText}</em>
-          {selection.hasManualSelection && <em>手动选点</em>}
-        </div>
-      </div>
-
       {error && <div className="energy-error">能源日视图加载失败：{error}</div>}
 
       <div className="energy-top">
-        <Panel title="能源协同运行" note={note} className="energy-realtime">
+        <Panel title="能源协同运行" note={dayControls} className="energy-realtime">
           {loading && timeline.length === 0 && <EmptyHint text="能源日视图加载中" />}
           {!loading && timeline.length === 0 && <EmptyHint text={unavailableReason ?? "所选日期暂无时序数据"} />}
           {timeline.length > 0 && (
             <>
               <div className="energy-chart energy-chart-power">
                 <ReactECharts
-                  option={makePowerOption(timeline, selectedSlot)}
+                  option={makePowerChartOption(timeline, selectedSlot)}
                   onEvents={chartEvents}
                   style={{ height: "100%", width: "100%" }}
                 />
@@ -190,10 +184,20 @@ export const EnergyPage = ({ data }: { data: DashboardData }) => {
                 ]}
                 dotColors={[chartColors.load, chartColors.storage, chartColors.grid, "#8b9099"]}
               />
-              <div className="split-chart">
+              <div className="split-chart pv-share-ring">
                 {snapshot.energy.pv_generation_kwh <= 0
                   ? <EmptyHint text="所选窗口暂无发电" />
-                  : <ReactECharts option={makePvShareOption(snapshot)} style={{ height: "100%", width: "100%" }} />}
+                  : (
+                    <>
+                      <ReactECharts option={makePvShareOption(snapshot)} style={{ height: "100%", width: "100%" }} />
+                      {pvShare && (
+                        <span className="pv-share-ring-value">
+                          <strong>{pvShare.label}</strong>
+                          <small>{pvShare.percent}%</small>
+                        </span>
+                      )}
+                    </>
+                  )}
               </div>
             </div>
           )}
@@ -259,12 +263,6 @@ const numberText = (value: number): string =>
 const integerText = (value: unknown): string => {
   const numeric = typeof value === "number" ? value : Number(value);
   return Number.isFinite(numeric) ? Math.round(numeric).toLocaleString("zh-CN") : "";
-};
-
-const dayStatusLabel = (status: EnergyDayView["day_status"]): string => {
-  if (status === "HISTORY") return "历史";
-  if (status === "TODAY") return "今日";
-  return "次日";
 };
 
 const dayViewSourceLabel = (view: EnergyDayView): string => {
@@ -339,38 +337,6 @@ const lineSeries = (
   data
 });
 
-const makePowerOption = (timeline: EnergyDayTimelinePoint[], selectedSlot: string | null | undefined) => ({
-  backgroundColor: "transparent",
-  color: [chartColors.load, chartColors.pv, chartColors.grid, chartColors.storage],
-  tooltip: { trigger: "axis", valueFormatter: integerText },
-  legend: {
-    top: 0,
-    right: 0,
-    itemWidth: 10,
-    itemHeight: 3,
-    itemGap: 10,
-    textStyle: { color: "#a8adb8", fontSize: 10 }
-  },
-  grid: { top: 30, left: 44, right: 10, bottom: 24 },
-  xAxis: seriesXAxis(timeline),
-  yAxis: { type: "value", name: "kW", nameTextStyle: axisLabelStyle, axisLabel: axisLabelStyle, splitLine: splitLineStyle },
-  series: [
-    lineSeries("负荷 实测", sourceSeries(timeline, "load_kw", "ACTUAL_EXECUTION"), chartColors.load, false, selectedSlot),
-    lineSeries("负荷 预测", sourceSeries(timeline, "load_kw", "FORECAST_PLAN"), chartColors.load, true),
-    lineSeries("光伏 实测", sourceSeries(timeline, "pv_kw", "ACTUAL_EXECUTION"), chartColors.pv, false),
-    lineSeries("光伏 预测", sourceSeries(timeline, "pv_kw", "FORECAST_PLAN"), chartColors.pv, true),
-    lineSeries("电网 实测", sourceSeries(timeline, "grid_import_kw", "ACTUAL_EXECUTION"), chartColors.grid, false),
-    lineSeries("电网 预测", sourceSeries(timeline, "grid_import_kw", "FORECAST_PLAN"), chartColors.grid, true),
-    {
-      name: "储能功率",
-      type: "bar",
-      barWidth: 5,
-      itemStyle: { color: chartColors.storage },
-      data: timeline.map((point) => point.storage_power_kw)
-    }
-  ]
-});
-
 const makeSocOption = (
   timeline: EnergyDayTimelinePoint[],
   selectedSlot: string | null | undefined,
@@ -436,7 +402,29 @@ const flowColor = (name: string): string => {
   return "#8b9099";
 };
 
-const makePvShareOption = (snapshot: EnergyDaySnapshot) => ({
+const pvShareDestinations = (snapshot: EnergyDaySnapshot) => [
+  { label: "直接供负荷", value: snapshot.pv_allocation.direct_load_kwh },
+  { label: "储能充电", value: snapshot.pv_allocation.storage_charge_kwh },
+  { label: "电网上网", value: snapshot.pv_allocation.grid_export_kwh },
+  { label: "未利用", value: snapshot.pv_allocation.curtailed_kwh }
+];
+
+export const pvShareLeader = (snapshot: EnergyDaySnapshot) => {
+  const destinations = pvShareDestinations(snapshot);
+  const leader = destinations.reduce((current, destination) =>
+    destination.value > current.value ? destination : current
+  );
+  const total = snapshot.energy.pv_generation_kwh;
+
+  return {
+    label: leader.label,
+    percent: total > 0
+      ? Math.min(100, Math.max(0, Math.round((leader.value / total) * 100)))
+      : 0
+  };
+};
+
+export const makePvShareOption = (snapshot: EnergyDaySnapshot) => ({
   backgroundColor: "transparent",
   color: [chartColors.load, chartColors.storage, chartColors.grid, "#8b9099"],
   tooltip: { trigger: "item", valueFormatter: (value: number) => formatKwh(value) },
@@ -446,12 +434,10 @@ const makePvShareOption = (snapshot: EnergyDaySnapshot) => ({
     center: ["50%", "50%"],
     label: { show: false },
     itemStyle: { borderColor: "#181b21", borderWidth: 2 },
-    data: [
-      { name: "直接供负荷", value: +snapshot.pv_allocation.direct_load_kwh.toFixed(2) },
-      { name: "储能充电", value: +snapshot.pv_allocation.storage_charge_kwh.toFixed(2) },
-      { name: "电网上网", value: +snapshot.pv_allocation.grid_export_kwh.toFixed(2) },
-      { name: "未利用", value: +snapshot.pv_allocation.curtailed_kwh.toFixed(2) }
-    ]
+      data: pvShareDestinations(snapshot).map(({ label, value }) => ({
+        name: label,
+        value: +value.toFixed(2)
+      }))
   }]
 });
 

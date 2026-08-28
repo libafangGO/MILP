@@ -14,8 +14,8 @@ from energy_api.repositories import ForecastRepository, TelemetryRepository
 from energy_api.response import Envelope, ok
 from energy_core.errors import ValidationError
 from energy_core.timegrid import require_aware
-from energy_domain import ForecastPoint, ForecastRun, ForecastTarget, RunStatus
-from energy_forecasting import forecast_load_same_time_average, forecast_pv_physical
+from energy_domain import ForecastPoint, ForecastPurpose, ForecastRun, ForecastTarget, RunStatus
+from energy_forecasting import forecast_load_same_time_average, forecast_pv_same_time_average
 
 router = APIRouter(tags=["forecasts"])
 
@@ -76,11 +76,11 @@ def create_forecast_run(
         )
         model_name = "same_time_average"
     elif payload.target == ForecastTarget.PV:
-        weather = telemetry_repo.query(
-            point_ids=["mp_weather_irradiance", "mp_weather_temperature"],
-            start=horizon_start,
-            end=horizon_end,
-            limit=10_000,
+        history = telemetry_repo.query(
+            point_ids=["mp_pv_power"],
+            start=horizon_start - timedelta(days=14),
+            end=horizon_start,
+            limit=20_000,
         )
         actuals = telemetry_repo.query(
             point_ids=["mp_pv_power"],
@@ -88,16 +88,16 @@ def create_forecast_run(
             end=horizon_end,
             limit=10_000,
         )
-        if not weather:
-            raise ValidationError("光伏预测缺少未来气象时序", target=payload.target.value)
-        forecast = forecast_pv_physical(
+        if not history:
+            raise ValidationError("光伏预测缺少历史光伏时序", target=payload.target.value)
+        forecast = forecast_pv_same_time_average(
             run_id,
-            weather,
+            history,
             horizon_start,
             horizon_end,
             actuals=actuals,
         )
-        model_name = "pv_physical_irradiance"
+        model_name = "pv_same_time_average"
     else:
         raise ValidationError("阶段一不实现电价预测模型", target=payload.target.value)
 
@@ -136,8 +136,9 @@ def list_forecast_runs(
     request_id: RequestIdDep,
     session: SessionDep,
     park_id: str = Query(description="园区 ID"),
+    purpose: ForecastPurpose | None = Query(default=None, description="预测用途筛选"),
 ) -> Envelope[ForecastRunList]:
-    runs = ForecastRepository(session).list_runs(park_id)
+    runs = ForecastRepository(session).list_runs(park_id, purpose=purpose)
     return ok(request_id, ForecastRunList(items=runs, total=len(runs)))
 
 

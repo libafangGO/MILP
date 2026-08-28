@@ -77,6 +77,22 @@ class StorageSpec(BaseModel):
         return energy_kwh / self.capacity_kwh * 100.0
 
 
+class DeviceParameterVersion(BaseModel):
+    id: str
+    park_id: str
+    version: int = Field(ge=0)
+    effective_from: datetime
+    created_at: datetime
+    storage_spec: StorageSpec
+    grid_connection: GridConnection
+
+    @model_validator(mode="after")
+    def _check_grid_limits(self) -> Self:
+        if self.grid_connection.export_limit_kw > self.grid_connection.capacity_kw:
+            raise ValueError("export_limit_kw must not exceed capacity_kw")
+        return self
+
+
 class PvSpec(BaseModel):
     asset_id: str
     installed_kwp: float = Field(gt=0)

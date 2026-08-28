@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from energy_core.timegrid import require_aware
 from energy_domain.enums import Confidence, ForecastTarget, RunStatus
@@ -19,6 +20,11 @@ class ForecastMetrics(BaseModel):
     rmse: float | None = None
     wape: float | None = None
     sample_count: int = 0
+
+
+class ForecastPurpose(StrEnum):
+    DAY_AHEAD = "DAY_AHEAD"
+    INTRADAY = "INTRADAY"
 
 
 class ForecastPoint(BaseModel):
@@ -40,7 +46,10 @@ class ForecastRun(BaseModel):
     id: str
     park_id: str
     target: ForecastTarget
+    purpose: ForecastPurpose = ForecastPurpose.DAY_AHEAD
     issue_time: datetime = Field(description="仿真时间")
+    data_cutoff_time: datetime | None = None
+    base_plan_id: str | None = None
     horizon_start: datetime
     horizon_end: datetime
     interval_minutes: int = 15
@@ -52,10 +61,21 @@ class ForecastRun(BaseModel):
     metrics_baseline: ForecastMetrics = Field(default_factory=ForecastMetrics)
     created_at: datetime
 
-    @field_validator("issue_time", "horizon_start", "horizon_end", "created_at")
+    @field_validator("issue_time", "data_cutoff_time", "horizon_start", "horizon_end", "created_at")
     @classmethod
-    def _aware(cls, value: datetime) -> datetime:
-        return require_aware(value)
+    def _aware(cls, value: datetime | None) -> datetime | None:
+        return require_aware(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def _intraday_cutoff(self) -> ForecastRun:
+        if self.purpose is ForecastPurpose.INTRADAY:
+            if self.data_cutoff_time is None:
+                raise ValueError("日内预测必须提供 data_cutoff_time")
+            if self.base_plan_id is None:
+                raise ValueError("日内预测必须关联 base_plan_id")
+            if self.horizon_start != self.data_cutoff_time:
+                raise ValueError("日内预测 horizon_start 必须等于 data_cutoff_time")
+        return self
 
     def beats_baseline(self, min_improvement: float = 0.15) -> bool:
         """增强模型未优于基线时不得标记为生产版本（docs/00 G-08）。"""

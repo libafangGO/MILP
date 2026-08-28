@@ -14,7 +14,6 @@ from energy_api.db.models import (
     MeterPointRow,
     ParkRow,
     PvSpecRow,
-    ScenarioRow,
     StorageSpecRow,
     TariffPeriodRow,
     TariffPlanRow,
@@ -25,7 +24,6 @@ from energy_api.seed.default_park import (
     DEFAULT_METER_POINTS,
     DEFAULT_PARK,
     DEFAULT_PV_SPEC,
-    DEFAULT_SCENARIOS,
     DEFAULT_STORAGE_SPEC,
     DEFAULT_TARIFF,
 )
@@ -43,7 +41,6 @@ def seed_default_park(session: Session) -> bool:
     """
     if session.get(ParkRow, DEFAULT_PARK.id) is not None:
         changed = _seed_missing_meter_points(session)
-        changed = _seed_missing_scenarios(session) or changed
         if changed:
             session.flush()
         return changed
@@ -127,7 +124,6 @@ def seed_default_park(session: Session) -> bool:
             ],
         )
     )
-    _seed_missing_scenarios(session)
     session.flush()
     logger.info("seed.default_park_created", park_id=DEFAULT_PARK.id)
     return True
@@ -146,27 +142,6 @@ def _seed_missing_meter_points(session: Session) -> bool:
                 metric=point.metric.value,
                 unit=point.unit,
                 external_code=point.external_code,
-            )
-        )
-        changed = True
-    return changed
-
-
-def _seed_missing_scenarios(session: Session) -> bool:
-    changed = False
-    for scenario in DEFAULT_SCENARIOS:
-        if session.get(ScenarioRow, scenario.id) is not None:
-            continue
-        session.add(
-            ScenarioRow(
-                id=scenario.id,
-                name=scenario.name,
-                description=scenario.description,
-                is_builtin=scenario.is_builtin,
-                seed=scenario.seed,
-                parameters=scenario.parameters.model_dump(mode="json"),
-                version=scenario.version,
-                created_from=scenario.created_from,
             )
         )
         changed = True

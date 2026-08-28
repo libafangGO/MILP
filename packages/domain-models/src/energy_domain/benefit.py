@@ -32,7 +32,7 @@ class BenefitResult(BaseModel):
 
     勾稽关系（docs/03 §2.7）：
         gross_benefit = baseline_cost - optimized_cost
-        net_benefit   = gross_benefit - degradation_cost
+        net_benefit   = gross_benefit - degradation_cost - storage_start_cost
     """
 
     id: str
@@ -44,6 +44,11 @@ class BenefitResult(BaseModel):
     export_revenue_yuan: float
     dr_execution_cost_yuan: float = Field(default=0.0, ge=0)
     degradation_cost_yuan: float = Field(ge=0)
+    charge_start_count: int = Field(default=0, ge=0)
+    discharge_start_count: int = Field(default=0, ge=0)
+    charge_start_cost_yuan: float = Field(default=0.0, ge=0)
+    discharge_start_cost_yuan: float = Field(default=0.0, ge=0)
+    storage_start_cost_yuan: float = Field(default=0.0, ge=0)
     gross_benefit_yuan: float
     net_benefit_yuan: float
     throughput_kwh: float = Field(ge=0)
@@ -60,11 +65,26 @@ class BenefitResult(BaseModel):
                 f" = {expected_gross}，但 gross_benefit_yuan = {self.gross_benefit_yuan}"
             )
 
-        expected_net = self.gross_benefit_yuan - self.degradation_cost_yuan
+        expected_start_cost = self.charge_start_cost_yuan + self.discharge_start_cost_yuan
+        if abs(expected_start_cost - self.storage_start_cost_yuan) > _TOLERANCE_YUAN:
+            raise ValueError(
+                "启动成本不勾稽："
+                f"charge_start({self.charge_start_cost_yuan})"
+                f" + discharge_start({self.discharge_start_cost_yuan})"
+                f" = {expected_start_cost}，但 storage_start_cost_yuan = "
+                f"{self.storage_start_cost_yuan}"
+            )
+
+        expected_net = (
+            self.gross_benefit_yuan
+            - self.degradation_cost_yuan
+            - self.storage_start_cost_yuan
+        )
         if abs(expected_net - self.net_benefit_yuan) > _TOLERANCE_YUAN:
             raise ValueError(
                 "净收益不勾稽："
                 f"gross({self.gross_benefit_yuan}) - degradation({self.degradation_cost_yuan})"
+                f" - storage_start({self.storage_start_cost_yuan})"
                 f" = {expected_net}，但 net_benefit_yuan = {self.net_benefit_yuan}"
             )
 

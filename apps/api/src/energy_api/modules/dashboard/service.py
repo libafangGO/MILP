@@ -116,7 +116,25 @@ def aggregate_day(
     storage_capacity_kwh: float,
     peak_reduction_kw: float | None,
 ) -> DisplayAggregate:
-    period_end = period_start + timedelta(days=1)
+    return aggregate_period(
+        points,
+        period_start=period_start,
+        period_end=period_start + timedelta(days=1),
+        as_of=as_of,
+        storage_capacity_kwh=storage_capacity_kwh,
+        peak_reduction_kw=peak_reduction_kw,
+    )
+
+
+def aggregate_period(
+    points: list[TelemetryPoint],
+    *,
+    period_start: datetime,
+    period_end: datetime,
+    as_of: datetime,
+    storage_capacity_kwh: float,
+    peak_reduction_kw: float | None,
+) -> DisplayAggregate:
     by_ts: dict[datetime, dict[str, float]] = defaultdict(dict)
     for telemetry_point in points:
         if (

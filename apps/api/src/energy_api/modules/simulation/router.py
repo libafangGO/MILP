@@ -12,9 +12,11 @@ from enum import StrEnum
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from energy_api.deps import ClockDep, RequestIdDep
+from energy_api.deps import ClockDep, RequestIdDep, SessionDep
 from energy_api.response import Envelope, ok
+from energy_api.services.intraday_orchestrator import run_intraday_tick
 from energy_core.clock import ClockState, SimulationClock
+from energy_core.settings import get_settings
 
 router = APIRouter(prefix="/simulation", tags=["simulation"])
 
@@ -46,6 +48,7 @@ def control_clock(
     payload: ClockControlRequest,
     request_id: RequestIdDep,
     clock: ClockDep,
+    session: SessionDep,
 ) -> Envelope[ClockState]:
     if not isinstance(clock, SimulationClock):
         raise HTTPException(
@@ -53,6 +56,7 @@ def control_clock(
             detail=f"当前时钟模式为 {clock.state().mode.value}，不支持控制操作",
         )
 
+    previous_boundary = clock.now_interval()
     match payload.action:
         case ClockAction.START:
             clock.resume()
@@ -73,4 +77,49 @@ def control_clock(
                 raise HTTPException(status_code=422, detail="RESET 需要 start 参数")
             clock.reset(payload.start)
 
+    if payload.action in {ClockAction.STEP, ClockAction.ADVANCE}:
+        _run_crossed_intraday_ticks(
+            session=session,
+            clock=clock,
+            previous_boundary=previous_boundary,
+        )
+
     return ok(request_id, clock.state())
+
+
+def _run_crossed_intraday_ticks(
+    *,
+    session,
+    clock: SimulationClock,
+    previous_boundary: datetime,
+) -> None:
+    current_boundary = clock.now_interval()
+    boundary = previous_boundary + timedelta(minutes=15)
+    while boundary <= current_boundary:
+        clock_at_boundary = _BoundaryClock(clock, boundary)
+        run_intraday_tick(
+            session=session,
+            clock=clock_at_boundary,
+            park_id=get_settings().default_park_id,
+        )
+        boundary += timedelta(minutes=15)
+
+
+class _BoundaryClock:
+    """为同一注入时钟提供指定边界，避免从系统时间推导业务时间。"""
+
+    def __init__(self, clock: SimulationClock, boundary: datetime) -> None:
+        self._clock = clock
+        self._boundary = boundary
+
+    def now(self) -> datetime:
+        return self._boundary
+
+    def now_interval(self) -> datetime:
+        return self._boundary
+
+    def sleep_until(self, target: datetime) -> None:
+        self._clock.sleep_until(target)
+
+    def state(self) -> ClockState:
+        return self._clock.state()
